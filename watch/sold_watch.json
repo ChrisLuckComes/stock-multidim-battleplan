@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "note": "卖出票·倒T回补观察池（老罗 2026-11-30 定）。卖出后不 forget，进此池盘中定点扫「低吸回补」信号。与 reclaim_watch（收盘站上卖出价的追高式收复）方向相反：本池要的是买回价<卖价、做低成本。扫描入口 gates/sold_watch.py。",
+  "default_gap_pct": 2.0,
+  "signal_spec": "前提=现价<=卖价×(1-gap_pct)；质量3信号=①站VWAP ②主力净额转正且近5分钟续流入 ③结构(分时双底抬高 或 缩量回踩不破MA5)。3/3=★★强提醒 2/3=★关注 <=1/3=静默。只提醒不下单，执行仍走四闸+R口径+T+1。",
+  "pool": [
+    {
+      "code": "688018",
+      "name": "乐鑫科技",
+      "prefix": "sh",
+      "sold_price": 161.92,
+      "sold_date": "2026-11-30",
+      "sold_qty": 200,
+      "pnl": 1158,
+      "direction": "止盈",
+      "logic_strength": "strong",
+      "logic": "端侧SoC+开源生态护城河+物理AI伴生；MA200上方趋势票，11月创前复权历史高183.85；深V当日主力净回补4607万",
+      "gap_pct": 2.0,
+      "status": "watching",
+      "note": "160~162缩量回踩不破MA5+主力续流入 可评估接回；别死等158那根恐慌插针。逻辑强，可给标准仓。"
+    },
+    {
+      "code": "300033",
+      "name": "同花顺",
+      "prefix": "sz",
+      "sold_price": 204.21,
+      "sold_date": "2026-11-30",
+      "sold_qty": 100,
+      "pnl": -519,
+      "direction": "止损",
+      "logic_strength": "weak",
+      "logic": "互金龙头，消息驱动反弹票，非趋势票；按短打管，无活逻辑长持",
+      "gap_pct": 2.0,
+      "status": "watching",
+      "note": "逻辑弱，仅短打倒T、信号到也只最小仓；不追、不长期跟踪。若放量站回卖出价属另一套(reclaim)，不由本池管。"
+    }
+  ]
+}
