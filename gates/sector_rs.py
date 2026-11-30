@@ -74,7 +74,8 @@ MIN_N = 5            # 板块有效样本下限（CPO 光模块仅 7 只，8 会
 DENY_PCT = 0.40      # ★ 硬否决线：板块内后 40% 不做（实测负超额）
 FRONT_PCT = 0.70     # 前排线：只作排序加分与文案，不作为放行条件
 LEADER_RANK = 1      # 板块内第 1 名 = 龙头
-STALE_DAYS = 3       # 库内数据滞后超过这么多天 ⇒ 降级
+STALE_DAYS = 3       # peer 停牌剔除线（日历天，仅用于把长期停牌的同行剔出分母）
+STALE_TD = 2         # 库内日线落后 ≥ 这么多个**交易日** ⇒ RS 判 unknown（不可用于否决）
 WEAK_REL = -8.0      # 板块 20 日中位 − 全市场中位 < 此值(pt) ⇒ 板块崩塌，RS 判无意义
 WEAK_ABS = -18.0     # 板块 20 日中位 < 此值(绝对%) 也算崩塌（防全市场普涨时的高估）
 
@@ -316,6 +317,53 @@ def _trade_gap(latest, d):
         return 9999
 
 
+_TD_CACHE = {}
+
+
+def _trade_gap_td(latest, d, db_path=None):
+    """latest 比 d 晚了几个**交易日**（用于「库内数据是否陈旧」的判定）。
+
+    ⚑ 2026-11-30 修（601628 实证）：原来 stale 判定用日历天差，11-27(周五) → 11-30(周一)
+      日历差 3 天、正好不满足 `gap > STALE_DAYS(3)` ⇒ 陈旧数据漏网照常判 deny。
+      而这 1 个交易日里本票 +6.7%，20 日涨幅 3.76% → 9.43%、板块名次 4/5 → 1/5，
+      同一份报告里出现「主报告领涨者 / RS 后排不做」两个相反结论。
+      日历天与交易日不可混用：周末、长假都会把日历差放大，却只隔 1 个交易日。
+    """
+    import datetime as _dt
+    try:
+        d_l = _dt.date.fromisoformat(latest)
+        d_d = _dt.date.fromisoformat(d)
+    except Exception:
+        return 9999
+    if d_l <= d_d:
+        return 0
+    key = ((db_path or DB_PATH), latest, d)
+    if key in _TD_CACHE:
+        return _TD_CACHE[key]
+    n = None
+    db = db_path or DB_PATH
+    try:
+        con = sqlite3.connect(db)
+        try:
+            n = con.execute(
+                "select count(distinct d) from bars where d > ? and d <= ?", (d, latest)
+            ).fetchone()[0]
+        finally:
+            con.close()
+    except Exception:
+        n = None
+    if not n:
+        # 库内数不到交易日（说明 asof 之后的数据根本没入库）⇒ 无法精确计数。
+        # ⚑ 兜底不能按 5/7 折算：周五→周一 会折成 2，而盘中「asof=今天、库=昨收」也是这种情况，
+        #   一旦折成 2 就会把盘中所有票打成 unknown，闸门整体失效。
+        #   故按「最小可能值 1」兜底（至少隔 1 个交易日），只有跨一周以上才认定严重滞后：
+        #   gap=1 时仍可放行 pass、只禁止「后排判死」（见下文 stale_deny_blocked）。
+        cal = (d_l - d_d).days
+        n = 3 if cal >= 8 else 1
+    _TD_CACHE[key] = int(n)
+    return int(n)
+
+
 _MKT_CACHE = {}
 
 
@@ -438,7 +486,7 @@ def assess(code, name=None, market="CN", members=None, sector=None,
         if len(seq) < win + 1:
             continue
         last_d = seq[-1][0]
-        gap = _trade_gap(latest, last_d)
+        gap = _trade_gap(latest, last_d)   # 日历天口径：只判「长期停牌剔除」，不参与陈旧判定
         if gap > STALE_DAYS:          # 停牌太久，剔除出分母
             continue
         c_now, c_then = seq[-1][1], seq[-(win + 1)][1]
@@ -498,16 +546,29 @@ def assess(code, name=None, market="CN", members=None, sector=None,
                out["sector_rel"] or 0.0, ranked[c] * 100, rank, len(ranked)))
         return out
 
-    # 数据滞后
+    # 数据滞后（交易日口径）
     if asof:
-        gap = _trade_gap(asof, latest)
+        gap = _trade_gap_td(asof, latest, db_path=db_path)
         out["stale_days"] = gap
-        if gap > STALE_DAYS:
+        if gap >= STALE_TD:
             out["verdict"] = "unknown"
             out["action_cn"] = "RS 数据滞后，需刷新后再判"
             out["reasons"].append(
-                "本地日线最新 %s，比报告基准日 %s 落后 %d 天 ⇒ RS 分位不可用于否决，降级 watch。"
+                "本地日线最新 %s，比报告基准日 %s 落后 %d 个交易日 ⇒ RS 分位不可用于否决，降级 watch。"
                 "跑 `python screener/bao_store.py refresh-bars` 补数。" % (latest, asof, gap))
+            return out
+        if gap == 1 and tier == "back":
+            # ⚑ 只隔 1 个交易日、但结论是「后排判死」时不许 kill：
+            #   1 个交易日内暴涨/暴跌足以翻转名次（601628 实例：3.76%→9.43%，4/5→1/5）。
+            #   「宁可放过，不可误杀」—— 陈旧数据不可用于否决，但可用于放行。
+            out["verdict"] = "unknown"
+            out["stale_deny_blocked"] = True
+            out["action_cn"] = "RS 数据落后 1 个交易日，后排判定不予否决（需人工确认）"
+            out["reasons"].append(
+                "本地日线最新 %s，落后报告基准日 %s 共 1 个交易日（该日数据未入库）；本票此刻分位落在后排（第 %d/%d 名），"
+                "但单个交易日的涨跌即可翻转名次（实例 601628：3.76%%→9.43%%、第 4/5→第 1/5），"
+                "**陈旧数据不用于否决**：判 unknown 而非 deny。要死判请先补数。"
+                % (latest, asof, rank, len(ranked)))
             return out
 
     if out.get("sector_source") == "auto":
@@ -633,7 +694,7 @@ def _selftest():
         # 数据滞后 → 降级 unknown
         r = assess("600009", members=list(fake), sector="测试板块", asof="2026-02-20")
         chk(r["verdict"] == "unknown", "滞后应降级 unknown")
-        chk(r["stale_days"] and r["stale_days"] > STALE_DAYS, "应记录滞后天数")
+        chk(r["stale_days"] and r["stale_days"] >= STALE_TD, "应记录滞后交易日数")
         # 必须自标闸门
         chk(assess("600000", members=list(fake), sector="x")["is_gate"] is True, "必须自标闸门")
     finally:
