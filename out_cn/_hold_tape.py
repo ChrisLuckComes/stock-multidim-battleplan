@@ -31,9 +31,10 @@ def run(code):
     # ---- 5分钟 ----
     bars = json.loads(get('http://money.finance.sina.com.cn/quotes_service/api/json_v2.php/'
                           'CN_MarketData.getKLineData?symbol=%s&scale=5&ma=no&datalen=120' % sym))
-    today = [b for b in bars if b['day'][:10] == '2026-11-27']
-    if not today:
-        today = [b for b in bars if b['day'][:10] == bars[-1]['day'][:10]]
+    # 日期不写死：取分时序列最后一根的日期（新浪 5 分钟末根即最近交易日）
+    last_d = bars[-1]['day'][:10]
+    today = [b for b in bars if b['day'][:10] == last_d]
+    print('  分时基准日 %s' % last_d)
     up_v = dn_v = 0.0
     pv = 0.0; above = 0.0
     seg = {'开盘30分': [0, 0.0, 0.0], '上午余': [0, 0.0, 0.0], '午后': [0, 0.0, 0.0], '尾盘30分': [0, 0.0, 0.0]}
