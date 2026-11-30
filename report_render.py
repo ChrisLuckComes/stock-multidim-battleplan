@@ -1670,7 +1670,10 @@ def build_breakout_hold_gate(a, n):
       3. **主力资金单因子不得独立定性洗盘 vs 派发**，必须配突破位状态。
     """
     try:
-        import breakout_hold as _BH
+        # ⚑ 2026-11-30 修：原来写 `import breakout_hold`（顶层名），在 report_render
+        #   进程里必然 ModuleNotFoundError ⇒ 静默 return "" ⇒ **这张卡从来没渲染过**。
+        #   本仓库 `gates/` 是包，其他地方统一用 `from gates.x import y`。
+        from gates import breakout_hold as _BH  # noqa: F401  仅作可用性检查
     except Exception:                               # noqa: BLE001
         return ""
     m = a.get("meta") or {}
@@ -1683,7 +1686,8 @@ def build_breakout_hold_gate(a, n):
                 "本次未复核突破位（<code>python gates/breakout_hold.py &lt;code&gt;</code> "
                 "可单跑）。<br>⚑ <b>突破买法复核的参照物只能是突破位，不许用均线代替</b>。")
     v = str(ed.get("verdict") or "—")
-    cls = {"有效": "g-ok", "勉强有效": "g-warn", "收盘破位": "g-no"}.get(v, "")
+    cls = {"有效": "g-ok", "勉强有效": "g-warn",
+           "尚未突破": "g-warn", "收盘破位": "g-no"}.get(v, "")
     tip = ("<br><b>洗盘 vs 派发</b>：%s" % esc(str(ed.get("flow_note") or
                                           ed.get("wash_or_ship_hint") or "—")))
     tail = ""

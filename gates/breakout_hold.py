@@ -78,6 +78,9 @@ BODY_LOOKBACK = 10            # 在最近 N 根里找突破阳
 BODY_GONE = 100.0             # 回吐率 ≥100% ⇒ 实体全废（当日买家整体浮亏）
 BODY_GONE_HARD = 130.0        # 回吐率 ≥130% ⇒ 红牌（深度回吐，突破质量已否定）
 BODY_RECOVER = 90.0           # 回吐率 ≤90% ⇒ 实体基本保住（洗盘）
+
+FRESH_MAX_DAYS = 3            # 收盘站上沿 1~3 根内算「刚突破」（旧口径，保留常量兼容）
+RECENT_BREAK_BARS = 20        # 「近期突破」窗口：沿在此根数内被收盘站上过，才可做守住复核
 LIMIT_PCT_NEAR = 9.5          # 实体涨幅 ≥9.5% 视为涨停（沪 10% / 深主板 10%）
 
 # ── 铁律五：跌量 vs 涨量（**相对量能**，不是绝对换手） ─────────────────────
@@ -103,7 +106,7 @@ def atr(bars, n=14):
     return sum(trs[-k:]) / k
 
 
-def check_breakout_edge(bars, level, atr_v=None, last=None):
+def check_breakout_edge(bars, level, atr_v=None, last=None, level_kind=None):
     """突破位有效性复核（老罗三条铁律）。
 
     参数
@@ -113,6 +116,8 @@ def check_breakout_edge(bars, level, atr_v=None, last=None):
             本函数**不许**用均线或突破阳最高价替代（铁律一）。
     atr_v : ATR；不给则自算。
     last  : 指定被复核的那一根；默认 bars[-1]。
+    level_kind : 沿的性质。`"pressing"` = 上方还没被收盘站上的压力沿，
+            **此时不是「跌破」而是「尚未突破」**（老罗 2026-11-30 修）。
 
     返回 dict（键名见下）
     """
@@ -123,6 +128,17 @@ def check_breakout_edge(bars, level, atr_v=None, last=None):
     close = b["c"]
     low = b.get("l", close)
     if not level:
+        if level_kind == "pressing":
+            return {
+                "level": None, "close": close, "verdict": "尚未突破",
+                "intact_close": None, "undercut": False, "reclaim_ok": False,
+                "level_kind": "pressing",
+                "note": ("本票尚未收盘站上任何平台沿（上方仍有未破压力）"
+                         "⇒ 突破守住复核**不适用**：没有「已突破的沿」，就不存在「跌破」"),
+                "wash_or_ship_hint": (
+                    "**未突破的票不存在破位**：不要据本卡判「突破失败」；"
+                    "请等收盘站上平台沿、或直接看上方触发位"),
+            }
         return {"level": None, "verdict": "无突破位", "intact_close": None,
                 "note": "未取到突破位，**突破有效性未复核**（不许拿均线代替）"}
     if atr_v is None:
@@ -156,6 +172,7 @@ def check_breakout_edge(bars, level, atr_v=None, last=None):
 
     return {
         "level": level, "close": close, "low": low, "high": b.get("h", close),
+        "level_kind": level_kind,
         "intact_close": intact_close, "undercut": undercut, "reclaim_ok": undercut and intact_close,
         "undercut_pct": undercut_pct, "undercut_atr": undercut_atr,
         "verdict": verdict, "wash_or_ship_hint": hint, "atr": atr_v,
@@ -271,7 +288,8 @@ def check_body_retest(bars, body=None, atr_v=None):
     bb = body or find_breakout_body(bars)
     if not bb:
         return {"verdict": "无突破阳", "ret_pct": None, "body_low": None,
-                "note": ("最近 %d 根内无实体涨幅 ≥%.0f%% 的突破阳，"
+                "note": ("最近 %d 根内无实体涨幅 ≥%.0f%% 的突破阳（**突破当根不计**："
+                         "它后面还没有「后续」，回吐率无意义）⇒ "
                          "**没有大阳实体可作参照物**（不许拿均线代替）"
                          % (BODY_LOOKBACK, BODY_MIN_PCT))}
     close = bars[-1]["c"]
@@ -405,26 +423,97 @@ def check_vol_vs_body(bars, body=None, lookback=None):
 
 
 # ────────────────────────────── CLI ──────────────────────────────
-def auto_level(bars):
-    """自动取活平台沿（rule123.living_platform + pivots）；取不到返回 None。
+def _days_above(bars, level):
+    """全历史收盘价高于 level 的根数（与 rule123.living_platform 同口径）。"""
+    return sum(1 for b in bars if b.get("c") is not None and b["c"] > level)
+
+
+def _recent_break_level(bars, Hs, lookback=60, recent=None):
+    """取「近期确实被收盘站上过」的平台沿 —— 只有这种沿才配做守住复核。
+
+    ⚑ 2026-11-30 修（601628 / 601601 实证）：`living_platform` 在上方还有未破压力时
+      优先返回 `pressing`（那条还没破的沿）。那是**选买点**的口径（上方有压力才有突破意义），
+      但拿它做**守住复核**就是参照物错误 —— 尚未突破的沿，收盘低于它不叫「跌破」。
+
+    判据（两条必须同时成立）：
+      ① 该沿之后出现过收盘站上（否则从未突破）；
+      ② 最近一次站上发生在 `recent` 根之内（否则是几个月前的旧沿，不是本轮突破的参照物）。
+    ⇒ 601601 的 34.92 近 60 根从未触及 ⇒ 判「尚未突破」，不再误报「收盘破位」。
+    ⇒ 601628 的 38.89 只在 9-03 站上过（约 58 根前）⇒ 属旧沿，不参与本轮复核。
+
+    退化口径：pivots 未确认近端高点时，用「前 20 根最高价 + 今日收盘站上」兜底
+    （即 N 日新高口径），保证突破当根也能取到被突破的沿。
+    """
+    n = len(bars)
+    if n < 5:
+        return None
+    rc = RECENT_BREAK_BARS if recent is None else recent
+    last_c = bars[-1]["c"]
+    start = max(0, n - lookback)
+    cands = []
+    for i, h in Hs:
+        if i < start or h >= last_c:
+            continue
+        last_above = None
+        for j in range(n - 1, i, -1):
+            if bars[j].get("c") is not None and bars[j]["c"] > h:
+                last_above = j
+                break
+        if last_above is None:
+            continue
+        ago = (n - 1) - last_above
+        if ago <= rc:
+            cands.append((i, h, ago))
+    if cands:
+        i, h, ago = max(cands, key=lambda x: x[1])
+        return {"i": i, "price": h, "kind": "fresh_break", "bars_since_break": ago}
+
+    prior = bars[max(0, n - 1 - 20):n - 1]
+    if prior:
+        hi = max(b["h"] for b in prior)
+        if hi < last_c:
+            return {"i": n - 2, "price": hi, "kind": "fresh_break", "bars_since_break": 0}
+    return None
+
+
+def auto_level(bars, with_next=False):
+    """自动取突破位；取不到返回 None。
 
     ⚠ 铁律一：这里**只**用平台沿，**绝不用均线或突破阳最高价**替代。
-    ⚠ `living_platform` 返回 dict（price / kind / days_above）或 None —— 这里只取 price，
-       **kind 会在报告里显示**，让读者知道这个沿是「正在压的」还是「刚被破的」。
+
+    返回口径（老罗 2026-11-30 修）：
+      · 有「刚被收盘站上的沿」⇒ 用它（fresh_break）—— 这才是可做守住复核的突破位；
+      · 只有「上方未破的沿」⇒ price=None、kind="pressing"，**判尚未突破**，
+        不再把未破压力当突破位去算「跌破」。
+
+    `with_next=True` 返回三元组 (price, kind, 上方未破压力价)，供报告显示「还差多少可突破」。
     """
     try:
         import rule123 as R123
         Hs, _Ls = R123.pivots(bars)
-        r = R123.living_platform(bars, Hs, R123.atr14(bars))
-        if not r:
-            return None, None
-        if isinstance(r, dict):
-            return r.get("price"), r.get("kind")
-        if isinstance(r, (list, tuple)) and r:
-            return (r[1] if len(r) > 1 else r[0]), None
-        return None, None
+        atr_v = R123.atr14(bars)
+        r = R123.living_platform(bars, Hs, atr_v)
     except Exception:
-        return None, None
+        return (None, None, None) if with_next else (None, None)
+    if not r:
+        return (None, None, None) if with_next else (None, None)
+
+    kind = r.get("kind") if isinstance(r, dict) else None
+    if kind == "pressing":
+        fr = _recent_break_level(bars, Hs)
+        if fr:
+            out = (fr["price"], "fresh_break")
+            return out + (None,) if with_next else out
+        out = (None, "pressing")
+        return out + (r.get("price"),) if with_next else out
+
+    if isinstance(r, dict):
+        out = (r.get("price"), kind)
+        return out + (None,) if with_next else out
+    if isinstance(r, (list, tuple)) and r:
+        out = ((r[1] if len(r) > 1 else r[0]), None)
+        return out + (None,) if with_next else out
+    return (None, None, None) if with_next else (None, None)
 
 
 def _auto_level(bars):
@@ -450,8 +539,13 @@ def main():
     if not bars:
         print(f"[{code}] 取数失败")
         sys.exit(2)
-    level = a.level or _auto_level(bars)
-    e = check_breakout_edge(bars, level)
+    if a.level:
+        level, lvl_kind, next_res = a.level, None, None
+    else:
+        level, lvl_kind, next_res = auto_level(bars, with_next=True)
+    e = check_breakout_edge(bars, level, level_kind=lvl_kind)
+    if next_res:
+        e["next_resistance"] = next_res
 
     print("=" * 66)
     print(f" 突破有效性闸门 · {code} · 截至 {bars[-1]['d']}（src={src}）")

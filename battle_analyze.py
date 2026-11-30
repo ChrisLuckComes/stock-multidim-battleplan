@@ -2141,13 +2141,17 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
     if not is_us:
         try:
             import breakout_hold as _BH
-            # ⚠ auto_level 返回 **(price, kind) 二元组**（kind 供报告标明突破位来源：
+            # ⚠ auto_level 默认返回 **(price, kind) 二元组**（kind 供报告标明突破位来源：
             #   正在压的未破沿 / 刚被破的沿）。**必须解包**，整包传给 check_breakout_edge
             #   会让 `close >= level` 炸成 "float vs tuple"（2026-10-15 002244/600830 实测）。
-            _lvl, _lvl_kind = _BH.auto_level(bars)
-            _e = _BH.check_breakout_edge(bars, _lvl)
+            # ⚑ 2026-11-30 修：with_next=True 返回三元组，第三项是「上方未破压力价」；
+            #   kind="pressing" 时 price=None ⇒ 判「尚未突破」，不再拿未破压力算「跌破」。
+            _lvl, _lvl_kind, _next_res = _BH.auto_level(bars, with_next=True)
+            _e = _BH.check_breakout_edge(bars, _lvl, level_kind=_lvl_kind)
             if _lvl_kind:
                 _e["level_kind"] = _lvl_kind
+            if _next_res:
+                _e["next_resistance"] = _next_res
             try:
                 _e["flow_note"] = _BH.check_flow_vs_edge(
                     (out.get("scr") or {}).get("main_cost_flow"), _e)
