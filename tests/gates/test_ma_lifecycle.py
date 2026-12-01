@@ -12,6 +12,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+import gates.ma_lifecycle as ML  # noqa: E402
 from gates.ma_lifecycle import (  # noqa: E402
     NEAR_LONG_BAND,
     PERIODS,
@@ -266,6 +267,50 @@ def test_session_adapter_unknown_passthrough(monkeypatch):
     out = {"action": "能买", "reason": "原判能买"}
     r = apply_lifecycle_to_session(out, "000000", daily_bars=_bars(100, lambda i: 10 + i))
     assert r["action"] == "能买" and r["ma_lifecycle"]["ok"] is False
+
+
+# ── 分层唯一依据 = 多头排列（老罗 2026-12-01 19:49 校正） ────────────────
+def _stub_frame(aligned, above, close=100.0, ma_short=90.0, slope=-0.1, stage="uptrend"):
+    return {"ok": True, "stage": stage, "stage_cn": "上升趋势",
+            "above_short": above, "aligned": aligned,
+            "close": close, "ma_short": ma_short,
+            "ma_mid": 80.0, "ma_long": 70.0,
+            "slope_short": slope, "slope_mid": slope, "slope_long": slope}
+
+
+def test_p1_ignores_slope(monkeypatch):
+    """均线上 + 多头排列即 P1 —— MA中/长斜率即使为负也不得降级。
+
+    老罗原话：「P1档是均线上且多头排列」。此前把「斜率>0」塞进 P1，
+    导致敏芯 688286（排列成立、MA200 斜率 −0.1%）被误降 P2。
+    """
+    d = _stub_frame(aligned=True, above=True, slope=-9.9)
+    w = _stub_frame(aligned=True, above=True, slope=-9.9)
+    monkeypatch.setattr(ML, "classify_single",
+                        lambda bars, frame="day": d if frame == "day" else w)
+    r = ML.classify([{"c": 1.0}] * 10)
+    assert r["tier"] == 1 and r["allow_long"] is True
+    assert r["size_scale"] == 1.0
+
+
+def test_p2_when_above_but_not_aligned(monkeypatch):
+    """均线上但非多头排列 ⇒ P2（放行、降档）。"""
+    d = _stub_frame(aligned=False, above=True, slope=9.9, stage="bottom")
+    w = _stub_frame(aligned=False, above=True, slope=9.9, stage="bottom")
+    monkeypatch.setattr(ML, "classify_single",
+                        lambda bars, frame="day": d if frame == "day" else w)
+    r = ML.classify([{"c": 1.0}] * 10)
+    assert r["tier"] == 2 and r["allow_long"] is True and r["size_scale"] == 0.6
+
+
+def test_aligned_but_below_short_ma_not_p1(monkeypatch):
+    """排列成立但价格跌破短均 ⇒ 不是 P1（「均线上」是硬前提）。"""
+    d = _stub_frame(aligned=True, above=False, stage="top")
+    w = _stub_frame(aligned=True, above=False, stage="top")
+    monkeypatch.setattr(ML, "classify_single",
+                        lambda bars, frame="day": d if frame == "day" else w)
+    r = ML.classify([{"c": 1.0}] * 10)
+    assert r["tier"] == 3 and r["allow_long"] is False
 
 
 # ── 边界常量 ──────────────────────────────────────────────────────────────

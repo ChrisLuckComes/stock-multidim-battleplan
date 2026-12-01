@@ -16,16 +16,21 @@
   「对于均线多头排列，不做严格要求，而是区分优先级，在均线之上就可做，
     优先级次于多头排列。」（2026-12-01 追加 ⇒ 本文件 P1/P2 分级）
 
-★★ 两档放行（2026-12-01 追加，替代原「阶段2硬门槛」）★★
-  P1 优先档 = 日线+周线双确认阶段2（三均线多头排列 + 收盘>MA短 + 中长斜率>0）
-              ⇒ 做多，仓位系数 1.0
-  P2 次级档 = 日线收盘>日线MA50 AND 周线收盘>周线MA10（双周期都在短均线上方），
-              但排列未成 / 斜率未转正 ⇒ **也可做多**，仓位系数 0.6，
-              优先级低于 P1；不是「等同阶段2」，报告/闸门都必须标优先级
-  P4 禁做   = 日线+周线双空头排列（价格在短均线下方，天然落不进 P2）⇒ 空仓/做空
+★★ 两档放行（2026-12-01 追加 → 同日二次校正）★★
+  ⚑ 老罗 2026-12-01 19:49 校正原话：「P1档是均线上且多头排列，P2是均线上，非多头排列。」
+    ⇒ 两档的**唯一区分依据是「多头排列」**，不是斜率：
+      均线上 + 多头排列 ⇒ P1；均线上 + 非多头排列 ⇒ P2。
+      斜率自此**只作说明字段，不参与分层**（此前把「MA中/长斜率>0」塞进 P1、
+      把「斜率未转正」塞进 P2，是把判据加多了，已按老罗原话拆掉）。
+
+  P1 优先档 = 均线上 AND 多头排列 ⇒ 做多，仓位系数 1.0
+              均线上  ：日线收盘>MA50 且 周线收盘>MA10（双周期）
+              多头排列：日线 MA50>MA150>MA200 且 周线 MA10>MA30>MA40
+  P2 次级档 = 均线上 AND 非多头排列 ⇒ **也可做多**，仓位系数 0.6，优先级低于 P1
+  P4 禁做   = 日线+周线双空头排列 ⇒ 空仓/做空
   其余      = 观望（底部盘整 / 顶部形态 / 混合）
-  ⚑ 原来「非阶段2一律不做」的口径已按老罗 2026-12-01 追加指令放宽为 P2 可做；
-    这是**放宽**不是取消：P2 仍要求双周期收盘在短均线上方，且降档。
+  ⚑ 两条底线未松：① 必须**日线+周线都在短均线上方**（老罗「日线+周线结合使用」）；
+    ② **顶部形态不进 P2**（老罗「1、3 阶段什么也不做」）。
 
 ★★ 定位（与 cycle_stage 标注层的区别，必须分清）★★
   cycle_stage  = 14 心理阶段，**标注层**，只导航不否决；
@@ -148,15 +153,16 @@ def classify_single(bars, frame="day"):
     """单周期四阶段判定。bars: [{d,o,h,l,c,v}...] 旧→新。
 
     返回 {stage, stage_cn, action, action_cn, ma_short, ma_mid, ma_long,
-          slope_short, slope_mid, slope_long, close, above_short, ok, reason}；
-    样本不足 ok=False。
+          slope_short, slope_mid, slope_long, close, above_short, aligned, ok, reason}；
+    `aligned` = 三均线多头排列（ms>mm>ml），**分层唯一依据**；
+    `slope_*` 只作说明，不参与 stage/tier 判定。样本不足 ok=False。
     """
     ns, nm, nl = PERIODS[frame]
     need = max(nl + SLOPE_N, ns + SLOPE_N)
     out = {"stage": None, "ok": False, "frame": frame,
            "ma_short": None, "ma_mid": None, "ma_long": None,
            "slope_short": None, "slope_mid": None, "slope_long": None,
-           "close": None, "above_short": None,
+           "close": None, "above_short": None, "aligned": None,
            "reason": ""}
     if not bars or len(bars) < need:
         out["reason"] = "样本不足（%d < %d）" % (len(bars or []), need)
@@ -169,32 +175,39 @@ def classify_single(bars, frame="day"):
     except (KeyError, TypeError, ValueError) as exc:
         out["reason"] = "字段异常：%s" % exc
         return out
-    if None in (ms, mm, ml, sm, sl):
-        out["reason"] = "均线/斜率不足"
+    if None in (ms, mm, ml):
+        out["reason"] = "均线不足"
         return out
     out.update(ma_short=round(ms, 3), ma_mid=round(mm, 3), ma_long=round(ml, 3),
                slope_short=(None if ss is None else round(ss, 3)),
-               slope_mid=round(sm, 3), slope_long=round(sl, 3),
-               close=round(close, 3), above_short=bool(close > ms))
+               slope_mid=(None if sm is None else round(sm, 3)),
+               slope_long=(None if sl is None else round(sl, 3)),
+               close=round(close, 3), above_short=bool(close > ms),
+               aligned=bool(ms > mm > ml))
 
-    bull = (ms > mm > ml) and close > ms and sm > 0 and sl > 0
-    bear = (ms < mm < ml) and close < ms and sm < 0 and sl < 0
+    # ⚑ 阶段2/4 只认「排列 + 价在短均线同侧」，**斜率不参与判定**
+    #   （老罗 2026-12-01 19:49：「P1 是均线上且多头排列，P2 是均线上非多头排列」）。
+    #   斜率仅写进 why 供参考，避免把「缓涨/掉头」混进分层。
+    bull = (ms > mm > ml) and close > ms
+    bear = (ms < mm < ml) and close < ms
+    s_txt = "（斜率 %s / %s）" % (
+        "n/a" if sm is None else "%+.2f%%" % sm,
+        "n/a" if sl is None else "%+.2f%%" % sl)
     if bull:
         stage = "uptrend"
-        why = "三均线多头排列 + 收盘>MA%d + MA%d/MA%d 斜率均向上（%+.2f%%/%+.2f%%）" % (
-            ns, nm, nl, sm, sl)
+        why = "三均线多头排列 + 收盘>MA%d%s" % (ns, s_txt)
     elif bear:
         stage = "downtrend"
-        why = "三均线空头排列 + 收盘<MA%d + MA%d/MA%d 斜率均向下（%+.2f%%/%+.2f%%）" % (
-            ns, nm, nl, sm, sl)
+        why = "三均线空头排列 + 收盘<MA%d%s" % (ns, s_txt)
     elif (ml > 0 and abs(close / ml - 1.0) <= NEAR_LONG_BAND
           and ms / mm - 1.0 > TOP_SEPARATION):
         stage = "top"
         why = ("价格向下触碰长期均线（收盘%.2f vs MA%d %.2f）+ 短均仍高于中均%.2f%%"
-               " ⇒ 顶部形态（刚从多头下来）" % (close, nl, ml, (ms / mm - 1.0) * 100))
+               " ⇒ 顶部形态（刚从多头下来）%s"
+               % (close, nl, ml, (ms / mm - 1.0) * 100, s_txt))
     else:
         stage = "bottom"
-        why = "价格围绕长期均线波动/均线粘合，未成多头或空头排列 ⇒ 底部盘整"
+        why = "价格围绕长期均线波动/均线粘合，未成多头或空头排列 ⇒ 底部盘整%s" % s_txt
     cn, action, code = STAGE_ACTIONS[stage]
     out.update(stage=stage, stage_cn=cn, action=code, action_cn=action,
                ok=True, reason=why)
@@ -202,45 +215,48 @@ def classify_single(bars, frame="day"):
 
 
 def classify(bars, sym=None):
-    """日线 + 周线双确认 + **优先级分级**（老罗 2026-12-01）。
+    """日线 + 周线双确认 + **优先级分级**（老罗 2026-12-01，19:49 二次校正）。
 
-    P1 优先档：日线阶段2 AND 周线阶段2（多头排列 + 价>短均 + 中长斜率>0）⇒ 可做，×1.0
-    P2 次级档：日线收盘>MA50 AND 周线收盘>MA10（双周期均在短均线上方），
-               但未成多头排列 ⇒ **也可做**，×0.6，优先级次于 P1
+    **唯一区分依据 = 多头排列**（老罗原话：「P1 是均线上且多头排列，P2 是均线上非多头排列」）：
+    P1 优先档：均线上 AND 多头排列 ⇒ 可做，×1.0
+               均线上  = 日线收盘>MA50 且 周线收盘>MA10
+               多头排列 = 日线 MA50>MA150>MA200 且 周线 MA10>MA30>MA40
+    P2 次级档：均线上 AND 非多头排列 ⇒ **也可做**，×0.6，优先级次于 P1
     P4 禁做  ：日线+周线双空头排列 ⇒ 空仓或做空
-    其余     ：观望（底部盘整 / 顶部形态 / 单边在均线上 / 混合）
+    其余     ：观望（底部盘整 / 顶部形态 / 不在短均线上）
 
-    ⚑ 老罗 2026-12-01：「均线多头排列不做严格要求，在均线之上就可做，优先级次于
-      多头排列」⇒ P2 是**放行档**，不再因为「排列没成」一刀切禁开。
-    ⚑ 但仍守两条：① 必须**日线+周线都在短均线上方**（老罗原话「日线+周线结合使用」）；
-      ② **顶部形态不进 P2**（老罗原话「1、3 阶段什么也不做」）。
+    ⚑ 斜率已从分层判据里**拆掉**（只留 stage 说明字段）——
+      此前把「MA中/长斜率>0」塞进 P1 是把判据加多了，敏芯股份就因此从 P1 掉到 P2。
+    ⚑ 两条底线：① 必须**日线+周线都在短均线上方**；② **顶部形态不进 P2**。
     ⚑ 任一周期 unknown ⇒ 整体 unknown ⇒ 闸放行（不误杀，对齐仓库惯例）。
     """
     d = classify_single(bars, "day")
     w = classify_single(resample_weekly(bars), "week")
     all_ok = bool(d.get("ok") and w.get("ok"))
-    both_up = all_ok and d["stage"] == "uptrend" and w["stage"] == "uptrend"
     both_down = all_ok and d["stage"] == "downtrend" and w["stage"] == "downtrend"
     d_above, w_above = bool(d.get("above_short")), bool(w.get("above_short"))
+    d_align, w_align = bool(d.get("aligned")), bool(w.get("aligned"))
     above_both = all_ok and d_above and w_above
+    align_both = all_ok and d_align and w_align
     has_top = all_ok and "top" in (d["stage"], w["stage"])
 
     tier = None
     if not all_ok:
         stage, action, verdict = None, "unknown", "日线/周线样本不足 ⇒ unknown，闸放行不误杀"
-    elif both_up:
+    elif above_both and align_both:
         tier, stage, action = 1, "uptrend", "long"
-        verdict = ("P1 优先档｜日线+周线双确认阶段2（多头排列）⇒ 方向放行（×1.0），"
+        verdict = ("P1 优先档｜均线上 + 多头排列（日线 MA50>MA150>MA200、"
+                   "周线 MA10>MA30>MA40，且双周期收盘在短均线上方）⇒ 方向放行（×1.0），"
                    "再找战法买点")
+    elif above_both and not has_top:
+        tier, stage, action = 2, "above_ma", "long_secondary"
+        verdict = ("P2 次级档｜均线上但非多头排列｜日线收%.2f>MA50 %.2f、周线收%.2f>MA10 %.2f，"
+                   "排列未成（日线%s / 周线%s）⇒ 可做，优先级次于多头排列（建议×%.1f）"
+                   % (d["close"], d["ma_short"], w["close"], w["ma_short"],
+                      d["stage_cn"], w["stage_cn"], TIERS[2]["scale"]))
     elif both_down:
         tier, stage, action = 4, "downtrend", "flat_or_short"
         verdict = "P4 禁做档｜日线+周线双空头排列 ⇒ 空仓或做空，禁开新多"
-    elif above_both and not has_top:
-        tier, stage, action = 2, "above_ma", "long_secondary"
-        verdict = ("P2 次级档｜日线收%.2f>MA50 %.2f 且 周线收%.2f>MA10 %.2f，但未成多头排列"
-                   "（日线%s / 周线%s）⇒ 可做，优先级次于多头排列（建议×%.1f）"
-                   % (d["close"], d["ma_short"], w["close"], w["ma_short"],
-                      d["stage_cn"], w["stage_cn"], TIERS[2]["scale"]))
     else:
         tier, stage, action = 3, "transition", "none"
         why = []
