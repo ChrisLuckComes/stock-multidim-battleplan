@@ -84,6 +84,29 @@ def _broad(vals):
     return [{"d": b["d"], "c": v} for b, v in zip(_mk([0] * len(vals)), vals)]
 
 
+def _mk_seq(closes):
+    """同 _mk，但日期唯一。
+
+    ⚑ _mk 的日期按月份循环（"2026-%02d-01" % (i%12+1)），40 根会出现重复日期；
+    stock_rs 用 idx_map={d:c} 按日对齐，重复日期被折叠成「最后一次出现」，
+    导致个股与宽基错配、RS 正负号翻转（2026-12-01 新增用例时踩到）。
+    凡是要算 RS 的夹具都必须用本函数。
+    """
+    bars = []
+    for i, c in enumerate(closes):
+        prev = closes[i - 1] if i > 0 else c * 0.99
+        o = prev
+        h = max(o, c) * 1.001
+        l = min(o, c) * 0.999
+        bars.append({"d": "2026-%04d" % (i + 1), "o": round(o, 2), "c": round(c, 2),
+                     "h": round(h, 2), "l": round(l, 2), "v": 1.0})
+    return bars
+
+
+def _broad_seq(vals):
+    return [{"d": b["d"], "c": v} for b, v in zip(_mk_seq([0] * len(vals)), vals)]
+
+
 def _neutral_stock():
     """精确构造 NEUTRAL：上行后高位回踩、MA10 掉到 MA20 下方，但收盘仍站 MA20 上方、
     MA20 仍向上（动量未破）。用于区分 WEAK（破 MA20/MA20 向下）与 NEUTRAL。"""
@@ -163,6 +186,49 @@ def main():
     s7 = _rising(40, 30, -0.5)                       # 30 → 持续下行，MA20 向下、收盘<MA20
     r7 = quick_strength("002317", _mk(s7), broad_bars=_broad(_rising(40, 1000, 1)))
     check("对照 持续空头 仍 WEAK（豁免不漏放）", r7["verdict"] == "WEAK")
+
+    # ── 老罗 2026-12-01 重定口径回归 ─────────────────────────────────────
+    # 新口径：硬闸门只有「收盘同时站上 MA10 与 MA20」；MA10>MA20 与 MA20 斜率只区分
+    # P1/P2 优先级；RS 对宽基**不参与任何档位判定**（宽基异动期只标注失真）。
+
+    # 9) ★核心变化：RS 明显为负，但站上两线 + MA10>MA20 + MA20 上行 ⇒ 仍 STRONG(P1)
+    s9 = _rising(40, 10, 0.3)                  # 个股 40 日 +117%
+    b9 = _broad_seq(_rising(40, 1000, 60))     # 宽基 40 日 +234% ⇒ 个股显著跑输
+    r9 = quick_strength("002317", _mk_seq(s9), broad_bars=b9)
+    check("RS不作硬闸门: 站上两线+多头排列 ⇒ 仍 STRONG", r9["verdict"] == "STRONG")
+    check("RS不作硬闸门: 该票 RS 确实为负", r9["metrics"]["rs_slope"] < 0)
+    check("RS不作硬闸门: 归 P1 档", r9.get("priority") == "P1")
+
+    # 10) 紧一档：站上 MA20 但收盘跌破 MA10 ⇒ WEAK（新口径须同时站上两线）
+    s10 = _rising(40, 10, 0.3)
+    s10[-3:] = [19.5, 19.2, 19.0]              # 末段回踩：破 MA10、仍在 MA20 上方
+    r10 = quick_strength("002317", _mk_seq(s10), broad_bars=_broad_seq(_rising(40, 1000, 2)))
+    check("站上MA20但破MA10 ⇒ WEAK（须同时站上两线）", r10["verdict"] == "WEAK")
+    check("站上MA20但破MA10: above_ma10=False", r10["metrics"]["above_ma10"] is False)
+    check("站上MA20但破MA10: above_ma20=True", r10["metrics"]["above_ma20"] is True)
+    check("站上MA20但破MA10: 理由点名 MA10",
+          any("MA10" in (x or "") for x in r10["reasons"]))
+
+    # 11) P2 可做档：站上两线但 MA10<=MA20 ⇒ NEUTRAL + priority=P2（不否决）
+    r11 = quick_strength("002317", _mk(_neutral_stock()))
+    check("P2: 站上两线但 MA10<=MA20 ⇒ NEUTRAL", r11["verdict"] == "NEUTRAL")
+    check("P2: priority=P2", r11.get("priority") == "P2")
+    check("P2: 两条线都站上", r11["metrics"]["above_ma10"] is True
+          and r11["metrics"]["above_ma20"] is True)
+
+    # 12) 宽基异动（近5日 ≥6%）⇒ broad_anomaly=True，RS 注记为「失真」而不是「个股走弱」
+    b12v = _rising(40, 1000, 1)
+    b12v[-1] = b12v[-6] * 1.09                 # 宽基末根较 5 日前 +9%
+    r12 = quick_strength("002317", _mk_seq(_neutral_stock()), broad_bars=_broad_seq(b12v))
+    check("宽基异动: broad_anomaly=True", r12.get("broad_anomaly") is True)
+    check("宽基异动: broad_ret5≈+9%", abs((r12["metrics"]["broad_ret5"] or 0) - 9.0) < 0.5)
+    check("宽基异动: RS 注记含「失真」", any("失真" in (x or "") for x in r12["reasons"]))
+    check("宽基异动: 不因此判 WEAK", r12["verdict"] != "WEAK")
+
+    # 13) 宽基平稳时不该误标异动（阈值下限守门）
+    r13 = quick_strength("002317", _mk_seq(_neutral_stock()),
+                         broad_bars=_broad_seq(_rising(40, 1000, 1)))
+    check("宽基平稳: broad_anomaly=False", r13.get("broad_anomaly") is False)
 
     # 8) 前复权两跳链（2026-12-01）：旧端点 501 ⇒ 自动切腾讯 newfqkline，威科夫不再全落 src=db
     old_ep, new_ep = TX_FQ_ENDPOINTS[0][1], TX_FQ_ENDPOINTS[1][1]

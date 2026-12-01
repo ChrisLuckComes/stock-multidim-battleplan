@@ -9,17 +9,19 @@
 - 个股自身：收盘 vs MA20、MA20 斜率方向、MA10 vs MA20、近 20/5 日收益、近 10 日最大回撤。
 - 相对强度 RS：个股收盘 / 宽基指数收盘 的 20 日斜率（跑赢大盘=正）；复用 market_regime.stock_rs。
 
-判定（先弱后强）：
-- WEAK（不跑报告，硬否决只留绝对趋势信号）：收盘 < MA20 或 MA20 斜率 <= 0
-- STRONG（放行）：收盘 > MA20 且 MA20 斜率 > 0 且 MA10 > MA20 且 (RS 斜率 >= 0 或 RS 未知)
-- NEUTRAL（放行但标注）：其余（含 MA10<=MA20 且 RS<0 —— RS 是相对指标，只作软信号/理由注记，
-  不构成 WEAK 硬否决）
-- fresh_reclaim 豁免（老罗 2026-10-21 方案A）：当收盘站上 MA5/MA10/MA20 且 MA10>MA5
-  （巨阳刚收复中期线、短期均线尚未多头排列）时，不因 MA20 斜率<=0（及下第三条）前置硬拒，
-  放行到 rule123 的 fresh_reclaim/line_ride 判定反转质量；持续空头（收盘<MA20）不满足豁免仍判弱。
-
-RS 取数走 market_regime 的腾讯免费接口；取不到（离线/限流）时 RS 标 unknown，
-不因此判弱（避免误杀），仅在「MA10<=MA20 且 RS 明确负」时才用 RS 参与判弱。
+判定（老罗 2026-12-01 重定口径，取代 2026-10-15 版）：
+- **硬闸门只有一条**：收盘同时站上 MA10 与 MA20 ⇒ 就可以做（不跑报告才是例外）。
+- WEAK（硬中止）：收盘 < MA10 或 收盘 < MA20（任一条没站上）/ 日线不足 25 根。
+- STRONG = **P1 优先档**：站上两线 + MA10 > MA20 + MA20 斜率 > 0（多头排列且中期向上）。
+- NEUTRAL = **P2 可做档**：站上两线，但 MA10<=MA20 或 MA20 斜率<=0（反抽刚起步/中期线仍下行）。
+  ⇒ MA10>MA20 只是**排序优先级**（P1 高于 P2），**不是硬条件**，不得用它否决。
+- **RS 对宽基不是硬闸门**：既不判 WEAK、也不阻 STRONG，只作理由注记。
+  宽基自身异动（近 5 日 ≥ BROAD_ANOMALY_RET5）时标 `broad_anomaly=True`，
+  RS 注记为「失真·仅参考」。依据（2026-12-01 实测）：全市场个股 20 日中位数 -4.73%，
+  而科创50 20 日 +19.14% —— 基准被权重暴量拉爆期，几乎所有个股 RS 都为负，
+  拿它评个股强弱等于集体误判，故降为纯注记。
+- fresh_reclaim 豁免保留在 metrics 里供下游/report 使用；新口径下 WEAK 只由价格是否
+  站上两条均线决定，而 fresh_reclaim 定义已蕴含「站上 MA5/MA10/MA20」，故无需再豁免。
 
 市场通用（老罗 2026-10-15）：判定逻辑只依赖 bars + RS，A 股/美股同一套、
 不按市场重复实现；宽基由 market_regime.select_broad_indices 按代码分流
@@ -37,9 +39,17 @@ for _p in (_ROOT, _HERE):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 try:
-    from gates.market_regime import compute_market_regime, sma, stock_rs
+    from gates.market_regime import (compute_market_regime, fetch_index_bars,
+                                     sma, stock_rs)
 except Exception:  # 作为脚本直接在 gates/ 下运行
-    from market_regime import compute_market_regime, sma, stock_rs
+    from market_regime import compute_market_regime, fetch_index_bars, sma, stock_rs
+
+
+# ── 宽基异动阈值（老罗 2026-12-01）：宽基近 5 日涨幅 ≥ 此值 ⇒ RS 判为失真、仅参考 ──
+# 依据：2026-12-01 科创50 近 3 日 +17.24% / 近 5 日 +9.73% / 近 20 日 +19.14%，
+# 同期全市场个股中位数 5 日 +4.19%、20 日 -4.73%。基准被权重暴量拉爆时，
+# 个股"跑输宽基"是基准问题不是个股问题，RS 必须降级为注记。
+BROAD_ANOMALY_RET5 = 6.0
 
 
 def _slope_of(closes, k):
@@ -83,18 +93,21 @@ def quick_strength(code, bars, broad_bars=None, name=None):
     """
     out = {
         "verdict": "NEUTRAL",
+        "priority": None,
         "code": str(code),
         "name": name or str(code),
         "metrics": {},
         "reasons": [],
         "rs_state": "unknown",
         "broad_state": "unknown",
+        "broad_anomaly": False,
     }
     reasons = out["reasons"]
     m = out["metrics"]
 
     if not bars or len(bars) < 25:
         out["verdict"] = "WEAK"
+        out["priority"] = "P0"
         reasons.append("日线不足 25 根（数据不足，无法判定强度，按弱处理）")
         return out
 
@@ -133,7 +146,10 @@ def quick_strength(code, bars, broad_bars=None, name=None):
         "ret20": round(ret20, 2) if ret20 is not None else None,
         "ret5": round(ret5, 2) if ret5 is not None else None,
         "mdd10": round(mdd10, 2),
+        "above_ma10": (last > ma10) if ma10 else None,
         "above_ma20": (last > ma20) if ma20 else None,
+        # 保留供下游/report 显示；新口径下已不作为 WEAK 豁免开关（见模块 docstring）
+        "fresh_reclaim": fresh_reclaim_exempt,
     })
 
     # ── RS / 宽基（复用 market_regime）──
@@ -155,55 +171,69 @@ def quick_strength(code, bars, broad_bars=None, name=None):
     m["rs_slope"] = rs_slope
     m["leader"] = leader
 
+    # ── 宽基异动检测（老罗 2026-12-01）：宽基自身近 5 日暴量急涨 ⇒ RS 是「基准失真」
+    #    而非「个股走弱」，故只注记、不参与任何档位判定。
+    broad_ret5 = None
+    if broad_bars:
+        bc = [float(b["c"]) for b in broad_bars]
+        if len(bc) > 5 and bc[-6]:
+            broad_ret5 = (bc[-1] / bc[-6] - 1) * 100
+    else:
+        ix = out.get("broad_index")
+        if ix:
+            try:
+                ib = fetch_index_bars(ix)       # market_regime 内部带 TTL 缓存，二次取免费
+                if ib and len(ib) > 5 and float(ib[-6]["c"]):
+                    ic = [float(x["c"]) for x in ib]
+                    broad_ret5 = (ic[-1] / ic[-6] - 1) * 100
+            except Exception:
+                broad_ret5 = None
+    broad_anomaly = (broad_ret5 is not None and broad_ret5 >= BROAD_ANOMALY_RET5)
+    out["broad_anomaly"] = broad_anomaly
+    m["broad_ret5"] = round(broad_ret5, 2) if broad_ret5 is not None else None
+
     # ── 收集理由 ──
-    if ma20 and s20 is not None and s20 <= 0:
-        if fresh_reclaim_exempt:
-            reasons.append(
-                f"MA20 斜率 {s20:.2f}% ≤ 0（中期趋势向下）但 fresh_reclaim 豁免："
-                f"收盘已站上 MA5/MA10/MA20 且 MA10>MA5（巨阳刚收复中期线），"
-                f"放行到 rule123 判定反转质量")
-        else:
-            reasons.append(f"MA20 斜率 {s20:.2f}% ≤ 0（中期趋势向下）")
-    if ma20 and last < ma20:
-        reasons.append(f"收盘 {last:.2f} < MA20 {ma20:.2f}（价格在中期线下方）")
+    above_ma10 = m.get("above_ma10")
+    above_ma20 = m.get("above_ma20")
+    if above_ma10 is False:
+        reasons.append(f"收盘 {last:.2f} < MA10 {ma10:.2f}（未站上短期线）")
+    if above_ma20 is False:
+        reasons.append(f"收盘 {last:.2f} < MA20 {ma20:.2f}（未站上中期线）")
     if ma10_vs_ma20 is False:
-        reasons.append("MA10 ≤ MA20（短期不强于中期）")
+        reasons.append("MA10 ≤ MA20（短期不强于中期 → 降为 P2 次优先，不否决）")
+    if ma20 and s20 is not None and s20 <= 0:
+        reasons.append(f"MA20 斜率 {s20:.2f}% ≤ 0（中期线仍下行 → 按反抽对待，降为 P2，不否决）")
     if rs_slope is not None and rs_slope < 0:
-        reasons.append(f"RS 斜率 {rs_slope:.2f}% < 0（相对宽基走弱）")
+        if broad_anomaly:
+            reasons.append(
+                f"RS 斜率 {rs_slope:.2f}% < 0（宽基近5日 {broad_ret5:+.1f}% 异常急涨，"
+                f"相对强弱基准失真·仅参考，不参与判定）")
+        else:
+            reasons.append(f"RS 斜率 {rs_slope:.2f}% < 0（相对宽基走弱·仅注记，不否决）")
 
-    # ── 判定（先弱后强）──
-    weak = False
-    if ma20 and last < ma20:
-        weak = True
-    if s20 is not None and s20 <= 0:
-        weak = True
-    # ★ 深度 review P2 修（2026-11-05）：RS 斜率是**相对**指标（对宽基强弱），属排序/
-    #   软信号，不得作为 WEAK 硬否决成分 —— 「把排序器当否决器」是回测反复出现的反模式。
-    #   拆除后：MA10<=MA20 且 RS<0 不再硬判 WEAK，而是 NEUTRAL（RS<0 仍作理由注记，
-    #   且仍阻止 STRONG）。绝对弱势（破 MA20 / MA20 斜率<=0）仍是硬否决，WEAK 本体合规。
-    # if ma10_vs_ma20 is False and rs_slope is not None and rs_slope < 0:
-    #     weak = True
-    # fresh_reclaim 豁免：巨阳刚收复中期线 → 兜底不判弱，放行到 rule123 判定反转质量
-    if fresh_reclaim_exempt:
-        weak = False
-
+    # ── 判定（老罗 2026-12-01：硬闸门只有「站上 MA10 与 MA20」一条）──
+    weak = (above_ma10 is False) or (above_ma20 is False)
     if weak:
         out["verdict"] = "WEAK"
-        reasons.insert(0, "个股强度弱：不满足「跑一下」前置条件 → 只回强度结论，不跑完整报告。")
+        out["priority"] = "P0"
+        reasons.insert(0, "个股强度弱：未同时站上 MA10 与 MA20 → 只回强度结论，不跑完整报告。")
         return out
 
-    strong = (
-        (ma20 and last > ma20)
-        and (s20 is not None and s20 > 0)
+    # P1 = 站上两线 + MA10>MA20 + MA20 上行（多头排列且中期向上）
+    # ⚑ MA10>MA20 与 MA20 斜率只区分 **P1/P2 优先级**，都不得判 WEAK（排序器不是否决器）。
+    strong = bool(
+        (above_ma10 is True) and (above_ma20 is True)
         and (ma10_vs_ma20 is True)
-        and (rs_slope is None or rs_slope >= 0)
+        and (s20 is not None and s20 > 0)
     )
     if strong:
         out["verdict"] = "STRONG"
-        reasons.insert(0, "个股强度强：进入完整报告（battle_analyze）流程。")
+        out["priority"] = "P1"
+        reasons.insert(0, "个股强度强（P1 优先档）：站上 MA10/MA20 + MA10>MA20 + MA20 上行 → 跑完整报告。")
     else:
         out["verdict"] = "NEUTRAL"
-        reasons.insert(0, "个股强度中性：可跑完整报告，但注意以下非满分项。")
+        out["priority"] = "P2"
+        reasons.insert(0, "个股强度可用（P2 次优先档）：已站上 MA10/MA20，可跑完整报告，但非多头排列/中期线未上行。")
     return out
 
 
@@ -353,16 +383,19 @@ def main():
     res = quick_strength(a.code, bars, name=a.name)
     v = res["verdict"]
     print(f"\n=== 个股强度快判 · {res['name']} {a.code} ===")
-    print(f"结论：{v}")
+    print(f"结论：{v}" + (f"（{res.get('priority')} 档）" if res.get("priority") else ""))
     m = res["metrics"]
     print(f"  最新收盘      : {m.get('last_close')}")
     print(f"  MA10/MA20/MA50: {m.get('ma10')} / {m.get('ma20')} / {m.get('ma50')}")
-    print(f"  收盘>MA20     : {m.get('above_ma20')}    MA10>MA20 : {m.get('ma10_gt_ma20')}")
+    print(f"  收盘>MA10     : {m.get('above_ma10')}   收盘>MA20 : {m.get('above_ma20')}"
+          f"   MA10>MA20 : {m.get('ma10_gt_ma20')}")
     print(f"  MA20斜率      : {m.get('ma20_slope')}%")
     print(f"  近20日/5日收益: {m.get('ret20')}% / {m.get('ret5')}%")
     print(f"  近10日最大回撤: {m.get('mdd10')}%")
-    print(f"  RS斜率(对宽基): {m.get('rs_slope')}   龙头(leader) : {m.get('leader')}")
-    print(f"  宽基状态      : {res.get('broad_state')}   RS状态 : {res.get('rs_state')}")
+    print(f"  RS斜率(对宽基): {m.get('rs_slope')}   龙头(leader) : {m.get('leader')}"
+          f"   宽基近5日: {m.get('broad_ret5')}%")
+    print(f"  宽基状态      : {res.get('broad_state')}   RS状态 : {res.get('rs_state')}"
+          f"   宽基异动(RS失真): {res.get('broad_anomaly')}")
     print("  理由：")
     for r in res["reasons"]:
         print(f"    - {r}")
