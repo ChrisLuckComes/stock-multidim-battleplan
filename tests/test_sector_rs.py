@@ -182,6 +182,44 @@ def test_entry_gate_warns_on_unknown():
     assert "未验证" in html
 
 
+def test_entry_gate_transition_is_neutral_not_blocking():
+    """威科夫过渡 ⇒ 中性放行，报告必须标出来（不得混称普通「通过」）。
+
+    老罗 2026-12-01 20:12：「过渡就是 unknown，判断不清楚就走均线系统」。
+    """
+    a = {"sector_rs": {"verdict": "pass", "tier_cn": "板块前列", "sector": "x",
+                       "rank": 1, "n_ranked": 10},
+         "wyckoff": {"stage": "transition", "stage_cn": "过渡"}}
+    html = RR.build_entry_gate(a, {})
+    assert "g-ok" in html, "过渡不得阻塞通过"
+    assert "威科夫过渡" in html, "过渡通过必须自带标记"
+
+
+def test_entry_gate_transition_plus_p2_marks_both():
+    """过渡 + 均线 P2 ⇒ 通过，但两个降档标记都要打出来。"""
+    a = {"sector_rs": {"verdict": "pass", "tier_cn": "板块前列", "sector": "x",
+                       "rank": 1, "n_ranked": 10},
+         "wyckoff": {"stage": "transition", "stage_cn": "过渡"},
+         "plan": {"ma_lifecycle": {"ok": True, "allow_long": True, "tier": 2,
+                                   "day": {"stage_cn": "底部盘整"},
+                                   "week": {"stage_cn": "底部盘整"}}}}
+    html = RR.build_entry_gate(a, {})
+    assert "g-ok" in html
+    assert "P2 次级档" in html and "威科夫过渡" in html
+
+
+def test_entry_gate_transition_does_not_exempt_ma_gate():
+    """过渡只是「不否决」，均线 P3 ⇒ 仍否决。"""
+    a = {"sector_rs": {"verdict": "pass", "tier_cn": "板块前列", "sector": "x",
+                       "rank": 1, "n_ranked": 10},
+         "wyckoff": {"stage": "transition", "stage_cn": "过渡"},
+         "plan": {"ma_lifecycle": {"ok": True, "allow_long": False, "tier": 3,
+                                   "day": {"stage_cn": "底部盘整"},
+                                   "week": {"stage_cn": "底部盘整"}}}}
+    html = RR.build_entry_gate(a, {})
+    assert "g-no" in html and "均线" in html
+
+
 def test_entry_gate_passes_when_both_ok():
     a = {"sector_rs": {"verdict": "pass", "tier_cn": "板块龙头", "sector": "x",
                        "rank": 1, "n_ranked": 10},

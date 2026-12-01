@@ -6508,6 +6508,12 @@ def evaluate(sym, data_file=None, eod=False, *, market_regime_enabled=True, regi
             "session": _us.get("session") or None,
             "as_of": _us.get("as_of"),
         }
+        # ★ 2026-12-01：本分支同样是「重建」，均线闸结论必须一起带出，
+        #   否则盘中重跑的报告与 plan_entry 给出两套口径。
+        for _k in ("ma_lifecycle", "ma_lifecycle_veto", "ma_lifecycle_tier2",
+                   "size_scale_lifecycle", "mode_before_lifecycle", "short_allowed"):
+            if plan.get(_k) is not None:
+                out_live[_k] = plan[_k]
         return out_live
 
     plan = plan_entry(bars, ev, sym,
@@ -6630,7 +6636,14 @@ def evaluate(sym, data_file=None, eod=False, *, market_regime_enabled=True, regi
                "top_signal", "top_signal_veto",
                "month_super_yin", "month_one_star", "month_star_pair",
                "month_merged_star", "blacklist",
-               "market_regime", "market_regime_veto"):
+               "market_regime", "market_regime_veto",
+               # ★ 2026-12-01：均线生命周期主闸（老罗定的方向闸）也必须透传。
+               #   本函数是重建 out（只挑字段），漏一次就等于报告层看不到闸门结论 ——
+               #   实测 688072 拓荆：plan_entry 已判 P2 次级档，battle_analyze 写出的
+               #   analysis.json 里 plan 无 ma_lifecycle，报告只能显示「第三条判据未参与」。
+               #   与 ma_reclaim/tier_t0 漏传同一类 bug，白名单漏键是老毛病。
+               "ma_lifecycle", "ma_lifecycle_veto", "ma_lifecycle_tier2",
+               "size_scale_lifecycle", "mode_before_lifecycle", "short_allowed"):
         if plan.get(_k) is not None:
             out[_k] = plan[_k]
 

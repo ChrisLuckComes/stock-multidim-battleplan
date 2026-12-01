@@ -43,9 +43,9 @@ RS_UNK = {"verdict": "unknown", "tier": "unknown", "tier_cn": "未定位",
     (RS_DENY, {"stage": "markup", "stage_cn": "上涨"}, "deny"),
     (RS_PASS, {"stage": "distribution", "stage_cn": "派发"}, "deny"),
     (RS_DENY, {"stage": "distribution", "stage_cn": "派发"}, "deny"),
-    # 过渡（威中性 −1.63%/41%）不放行 —— 但也不否决
-    (RS_PASS, {"stage": "transition", "stage_cn": "过渡"}, "unknown"),
-    # markdown 只有短线反抽 alpha（中期 −0.56%）⇒ unknown
+    # ⚑ 过渡（无方向）⇒ 中性放行（老罗 2026-12-01 20:12：「判断不清楚就走均线系统」）
+    (RS_PASS, {"stage": "transition", "stage_cn": "过渡"}, "pass"),
+    # markdown 只有短线反抽 alpha（中期 −0.56%）⇒ unknown（未放开）
     (RS_PASS, {"stage": "markdown", "stage_cn": "下跌"}, "unknown"),
     (RS_UNK, {"stage": "markup", "stage_cn": "上涨"}, "unknown"),
 ])
@@ -72,7 +72,9 @@ def test_summary_line_short_forms():
     assert EG.summary_line(EG.judge(RS_PASS, {"stage": "markup"})) == "通过"
     assert EG.summary_line(EG.judge(RS_DENY, {"stage": "markup"})).startswith("否·板块后排")
     assert "派发" in EG.summary_line(EG.judge(RS_PASS, {"stage": "distribution"}))
-    assert EG.summary_line(EG.judge(RS_PASS, {"stage": "transition"})).startswith("未验证")
+    # 过渡放行但必须自带标记，不得与「威科夫吸筹/上涨」的通过混称
+    assert EG.summary_line(EG.judge(RS_PASS, {"stage": "transition"})) == "通过·威过渡"
+    assert EG.summary_line(EG.judge(RS_PASS, {"stage": "markdown"})).startswith("未验证")
 
 
 # ── ② gate_view 统一读取口 ──────────────────────────────────────────
@@ -226,6 +228,29 @@ def test_annotate_gate_lifecycle_unknown_does_not_veto(monkeypatch):
     out = SS.annotate_gate(rows, asof="2026-12-01", verbose=False)
     assert out[0]["gate"]["verdict"] == "unknown", "样本不足不得否决、也不得放行"
     assert "均线" in EG.summary_line(out[0]["gate"])
+
+
+def test_annotate_gate_transition_neutral_not_exempt_ma(monkeypatch):
+    """威科夫过渡 ⇒ 中性放行；但它**不能豁免均线闸**（过渡只是「不否决」）。
+
+    老罗 2026-12-01 20:12：「过渡就是 unknown，判断不清楚就走均线系统，应该 B」。
+    """
+    rows = [{"code": "688072", "name": "拓荆科技"}]
+    monkeypatch.setattr(SR, "assess_many", lambda codes, asof=None: {"688072": dict(RS_PASS)})
+
+    # 过渡 + 均线 P2 ⇒ pass，且必须带「威过渡」标记，不得混称普通通过
+    monkeypatch.setattr(SS, "_wy_one", lambda code, name=None: {
+        "stage": "transition", "stage_cn": "过渡", "src": "tx", "life": dict(LIFE_P2)})
+    g = SS.annotate_gate(rows, asof="2026-12-01", verbose=False)[0]["gate"]
+    assert g["verdict"] == "pass", "过渡不得阻塞 pass"
+    assert g["wy_neutral"] is True
+    assert EG.summary_line(g) == "通过·P2次级+威过渡"
+
+    # 过渡 + 均线 P3（不在均线上方）⇒ 仍 deny：过渡不豁免均线
+    monkeypatch.setattr(SS, "_wy_one", lambda code, name=None: {
+        "stage": "transition", "stage_cn": "过渡", "src": "tx", "life": dict(LIFE_FLAT)})
+    g = SS.annotate_gate(rows, asof="2026-12-01", verbose=False)[0]["gate"]
+    assert g["verdict"] == "deny", "过渡 + P3 必须 deny"
 
 
 def test_annotate_gate_without_life_field_keeps_old_behavior(monkeypatch):

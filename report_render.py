@@ -1790,12 +1790,15 @@ def build_entry_gate(a, n):
       ① 板块内 RS 不属后排 —— `gates/sector_rs.py`，deny 线 = 分位 0.40
          （实测：板块内后 40% 组超额 −0.58%/−0.68%，前 60% 非负）
       ② 威科夫不是派发 —— distribution 单维 −15.30%/胜率 0%（所有背景全负）
-      ③ 均线生命周期 日线+周线双确认阶段2 —— `gates/ma_lifecycle.py`
-         （1/3/4 阶段不做多；样本不足 ⇒ unknown 不否决）
+         ⚑ 过渡（transition）= unknown ⇒ **中性放行**（老罗 2026-12-01 20:12
+         「过渡就是 unknown，判断不清楚就走均线系统」），判定权交给均线闸
+      ③ 均线生命周期 —— `gates/ma_lifecycle.py`，P1（均线上+多头排列）/
+         P2（均线上、非多头排列）两档放行；P3/P4 否决；样本不足 ⇒ unknown
     筹码只作附注，**不参与判定**（吸筹 −0.08%、锁仓 +0.82%、拉升 −1.72% 皆噪音或反向）。
 
     `unknown` 一律「不否决、也不放行」：明写未验证，不假装通过。
-    ⚑ 判据与 `gates/entry_gate.judge()` 严格一致，扫描层与本报告不出两套口径。
+    ⚑ 判据**直接调用** `gates.entry_gate.judge()`（2026-12-01 起），不再手抄复制——
+    旧版本这里是一份复制品，改闸门时必漏（过渡放行 / P2 档两轮都漏过）。
     """
     from gates.us_wyckoff import from_analysis as _us_wy_gate
     _wg = _us_wy_gate(a)
@@ -1815,70 +1818,44 @@ def build_entry_gate(a, n):
             else:
                 _out += "<br>均线生命周期未验证（日线 %s / 周线 %s）" % (_dcn, _wcn)
         return _out
-    rs = a.get("sector_rs") if isinstance(a.get("sector_rs"), dict) else {}
-    wy = a.get("wyckoff") if isinstance(a.get("wyckoff"), dict) else {}
-    rs_v = str(rs.get("verdict") or "unknown")
-    wy_stage = str(wy.get("stage") or "")
-    wy_cn = str(wy.get("stage_cn") or "未知")
-    fails, oks, unk = [], [], []
-
-    # ① 板块 RS
-    if rs_v == "deny":
-        fails.append(
-            "**板块 RS 后排**：%s 内第 %s/%s 名（分位 %s%%）⇒ 后排杂毛不做"
-            % (esc(str(rs.get("sector") or "板块")), rs.get("rank"), rs.get("n_ranked"),
-               num((rs.get("pct") or 0) * 100, 0)))
-    elif rs_v == "pass":
-        oks.append("板块 RS %s（%s 第 %s/%s 名）"
-                   % (esc(str(rs.get("tier_cn") or "")), esc(str(rs.get("sector") or "")),
-                      rs.get("rank"), rs.get("n_ranked")))
-    else:
-        unk.append("板块 RS 未验证（%s）" % esc(str(rs.get("action_cn") or "无法定位")))
-
-    # ② 威科夫
-    if wy_stage == "distribution":
-        fails.append("**威科夫派发**（%s）：单维 −15.30%%/胜率 0%%，任何趋势背景都负" % esc(wy_cn))
-    elif wy_stage in ("accumulation", "markup"):
-        oks.append("威科夫 %s" % esc(wy_cn))
-    elif wy_stage == "markdown":
-        unk.append("威科夫 %s（只有短线反抽 alpha，中期 −0.56%%）" % esc(wy_cn))
-    else:
-        unk.append("威科夫 %s（无方向）" % esc(wy_cn))
-
-    # ③ 均线生命周期（老罗 2026-12-01：日线50/150/200 + 周线10/30/40 双确认）
-    #    与 gates/entry_gate.judge 同一判据，扫描层与本报告不会出现两套口径。
-    _life = (a.get("plan") or {}).get("ma_lifecycle")
-    if not isinstance(_life, dict) or _life.get("enabled") is False:
-        _life = None
-    life_ok = None
-    if _life is not None:
-        _dcn = esc(str(((_life.get("day") or {}).get("stage_cn")) or "样本不足"))
-        _wcn = esc(str(((_life.get("week") or {}).get("stage_cn")) or "样本不足"))
-        if _life.get("allow_long") is True:
-            life_ok = True
-            oks.append("均线生命周期 日线+周线双确认阶段2（上升趋势）")
-        elif _life.get("ok"):
-            life_ok = False
-            fails.append("**均线生命周期非阶段2**（日线 %s / 周线 %s）⇒ 1/3/4 阶段不做多"
-                         % (_dcn, _wcn))
-        else:
-            unk.append("均线生命周期未验证（日线 %s / 周线 %s）" % (_dcn, _wcn))
-
+    rs = a.get("sector_rs") if isinstance(a.get("sector_rs"), dict) else None
+    wy = a.get("wyckoff") if isinstance(a.get("wyckoff"), dict) else None
     # ⚑ 老罗 2026-11-25：筹码已退出闸门，首屏不再留任何筹码入口
     #   （筹码只出现在「威科夫 × 筹码」融合章节里）。
     chip_note = ""
+    _life = (a.get("plan") or {}).get("ma_lifecycle")
+    if not isinstance(_life, dict) or _life.get("enabled") is False:
+        _life = None
+    # ⚑ 2026-12-01：不再手抄判据，直接调 gates.entry_gate.judge()。
+    #   旧版这里是复制粘贴的「同一判据」，改闸门时必漏（过渡放行/P2 档就是这样漏的）。
+    try:
+        from gates.entry_gate import judge as _judge
+        g = _judge(rs, wy, _life)
+    except Exception:                            # noqa: BLE001
+        g = {"verdict": "unknown", "fails": [], "oks": [],
+             "unk": ["开仓闸门判定异常（gates.entry_gate 不可用）"],
+             "life_tier": None, "wy_neutral": False}
 
-    if fails:
+    v = g.get("verdict") or "unknown"
+    if v == "deny":
         head = "<span class='g-no'>✘ 开仓闸门不通过</span>"
-    elif unk:
+    elif v == "unknown":
         head = "<span class='g-warn'>⚠ 开仓闸门未完全验证</span>"
     else:
-        head = "<span class='g-ok'>✔ 开仓闸门通过</span>"
+        _tags = []
+        if g.get("life_tier") == 2:
+            _tags.append("P2 次级档")
+        if g.get("wy_neutral"):
+            _tags.append("威科夫过渡·中性放行")
+        head = ("<span class='g-ok'>✔ 开仓闸门通过</span>"
+                + ("（%s）" % "／".join(_tags) if _tags else ""))
 
+    body = "；".join(esc(str(x)) for x in (g.get("fails") or []))
+    oks = [esc(str(x)) for x in (g.get("oks") or [])]
+    unk = [esc(str(x)) for x in (g.get("unk") or [])]
+    line = head + (" —— " + body if body else "")
     tail = " ｜ ".join(["<b>必要条件</b>：" + "、".join(oks)] if oks else [])
     tail2 = " ｜ ".join(["<b>未验证</b>：" + "、".join(unk)] if unk else [])
-    body = "；".join(fails)
-    line = head + (" —— " + body if body else "")
     if tail or tail2:
         line += "<br>" + " ｜ ".join(x for x in (tail, tail2) if x)
     if not rs and not wy:

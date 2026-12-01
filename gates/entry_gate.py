@@ -26,6 +26,14 @@
    实测后 20% 组 −0.58%/−0.68%、20~40% 组 −0.19%/−0.18%（趋势票池内）。
 ② **威科夫不是派发**（`gates/wyckoff_stage.py`）
    派发单维 −15.30%/胜率 0%（任何趋势背景都负，见 `bt_chip_drain_exempt` 分层表）。
+   ⚑ **过渡（transition）= unknown ⇒ 中性放行**（老罗 2026-12-01 20:12：「过渡就是 unknown，
+   判断不清楚就走均线系统，应该 B」）。语义：威科夫没给出方向时**不得由它否决**，
+   判定权交给均线闸——但过渡也不加分，均线不合格照样 deny。
+   实证 `research/bt_wy_transition_2026-12-01.py`（19076 样本，超额 = 减同日全池均值）：
+   过渡 −1.36% / 吸筹 −1.85% / 上涨 −4.26% / 下跌 +0.08% / 派发 −8.39%——
+   过渡的超额优于吸筹与上涨，「没标签」当否决理由在数据上站不住。⚠ 单窗口
+   （个股日线仅 346 根），只支撑「过渡不该被否决」，不支撑「过渡优于吸筹」。
+   下跌（markdown）**未放开**：中期 −0.56%、只有短线反抽 alpha ⇒ 仍 unknown。
 ③ **均线生命周期 日线+周线 在短均线上方**（`gates/ma_lifecycle.py`）
    老罗 2026-12-01：「一起简简单单用威科夫 + 这套新均线系统快速判断能不能做多」。
    **两档通过，不是一档**（同日追加：「多头排列不做严格要求，区分优先级，
@@ -39,6 +47,8 @@
 
 组合：三条都验证通过 ⇒ `pass`；任一否决 ⇒ `deny`；其余 ⇒ `unknown`
 （**不否决也不放行** —— 未验证就不假装通过，与「算不出的数据不得用于否决」同纪律）。
+⚑ 威科夫过渡虽在 `unk` 的语义里，但**不阻塞 pass**（中性放行），`unk` 只用来提示
+「这条没给方向」，它不会单独把结论压成 unknown。
 
 ⚑ `life=None`（第三参数缺省）= 未接入，**完全不参与**（向后兼容，旧调用/旧 jsonl 结论不变）。
 
@@ -58,10 +68,18 @@ import sys
 VERDICTS = ("pass", "deny", "unknown")
 VERDICT_CN = {"pass": "通过", "deny": "否决", "unknown": "未验证"}
 
-#: 威科夫「不否决」的阶段。markdown 不进（中期 −0.56%，只有短线反抽 alpha）⇒ unknown。
+#: 威科夫「正向证据」：吸筹 / 上涨。
 WY_OK = ("accumulation", "markup")
 WY_BAD = ("distribution",)
 WY_WEAK = ("markdown",)
+#: 威科夫「无方向」：过渡。⚑ 老罗 2026-12-01 20:12「过渡就是 unknown，判断不清楚就
+#: 走均线系统，应该 B」⇒ **中性放行**，既不当否决也不当阻塞，只有均线闸能否决它。
+#: 实证（`research/bt_wy_transition_2026-12-01.py`，19076 样本，超额 = 减同日全池均值）：
+#: 过渡 −1.36% / 吸筹 −1.85% / 上涨 −4.26% / 下跌 +0.08% / 派发 −8.39%——
+#: 过渡的超额还优于吸筹与上涨，把「没标签」当否决理由在数据上站不住。
+#: ⚠ 该实证只有**单窗口**（库里个股日线 346 根，四个时点全落 2026-08~11），
+#: 不足以支撑「过渡优于吸筹」的绝对结论，只支撑「过渡不该被否决」。
+WY_NEUTRAL = ("transition",)
 
 #: 文案里的实测数字（改判据必须同步改这里，别让报告说旧数）
 NUM_POISON = "派发单维 −15.30%/胜率 0%（任何趋势背景都负）"
@@ -109,15 +127,19 @@ def judge(rs=None, wy=None, life=None):
 
     # ② 威科夫
     ws = _txt(wy.get("stage"))
-    wcn = _txt(wy.get("stage_cn")) or "未知"
+    wy_cn = _txt(wy.get("stage_cn")) or "未知"
+    wy_neutral = ws in WY_NEUTRAL
     if ws in WY_BAD:
-        fails.append("威科夫派发（%s）—— %s" % (wcn, NUM_POISON))
+        fails.append("威科夫派发（%s）—— %s" % (wy_cn, NUM_POISON))
     elif ws in WY_OK:
-        oks.append("威科夫 %s" % wcn)
+        oks.append("威科夫 %s" % wy_cn)
+    elif wy_neutral:
+        # ⚑ 老罗 2026-12-01 20:12：过渡 = unknown，判断不清就交给均线系统 ⇒ 中性放行
+        oks.append("威科夫 %s（无方向·中性放行，判定交给均线系统）" % wy_cn)
     elif ws in WY_WEAK:
-        unk.append("威科夫 %s（只有短线反抽 alpha，中期 −0.56%%）" % wcn)
+        unk.append("威科夫 %s（只有短线反抽 alpha，中期 −0.56%%）" % wy_cn)
     elif ws:
-        unk.append("威科夫 %s（无方向）" % wcn)
+        unk.append("威科夫 %s（无方向）" % wy_cn)
     else:
         unk.append("威科夫未验证（未算）")
 
@@ -149,8 +171,8 @@ def judge(rs=None, wy=None, life=None):
     if fails:
         verdict = "deny"
         reason = "；".join(fails)
-    elif rv == "pass" and ws in WY_OK and (life_ok is True or not life_given):
-        # life 缺省 ⇒ 旧行为；life 已接入 ⇒ 必须明证 stage2 才算 pass
+    elif rv == "pass" and (ws in WY_OK or wy_neutral) and (life_ok is True or not life_given):
+        # life 缺省 ⇒ 旧行为；life 已接入 ⇒ 必须明证 stage2/P2 才算 pass
         verdict = "pass"
         reason = "必要条件都验证通过：" + "、".join(oks)
     else:
@@ -162,7 +184,7 @@ def judge(rs=None, wy=None, life=None):
         "verdict_cn": VERDICT_CN[verdict],
         "fails": fails, "oks": oks, "unk": unk,
         "reason_cn": reason,
-        "rs_verdict": rv, "wy_stage": ws,
+        "rs_verdict": rv, "wy_stage": ws, "wy_neutral": wy_neutral,
         "life_stage": _txt(life.get("stage")) if life_given else None,
         "life_gate": life_ok,
         "life_tier": life_tier,
@@ -185,11 +207,16 @@ def describe(g, nd=2):
 
 
 def summary_line(g):
-    """短句（表格单元格用）：通过 / 通过·P2次级 / 否·板块后排 / 未验证·X。"""
+    """短句（表格单元格用）：通过 / 通过·P2次级 / 通过·威过渡 / 否·板块后排 / 未验证·X。"""
     g = g or {}
     v = _txt(g.get("verdict")) or "unknown"
     if v == "pass":
-        return "通过·P2次级" if g.get("life_tier") == 2 else "通过"
+        tags = []
+        if g.get("life_tier") == 2:
+            tags.append("P2次级")
+        if g.get("wy_neutral"):
+            tags.append("威过渡")
+        return "通过·" + "+".join(tags) if tags else "通过"
     if v == "deny":
         tags = []
         if g.get("rs_verdict") == "deny":
@@ -246,8 +273,10 @@ def _selftest():
     chk(g["verdict"] == "deny" and len(g["fails"]) == 2, "两条都否要并列")
 
     g = judge(RS_PASS, {"stage": "transition", "stage_cn": "过渡"})
-    chk(g["verdict"] == "unknown", "威科夫过渡应 unknown（不放行）")
-    chk(g["unk"], "unknown 必须写原因")
+    chk(g["verdict"] == "pass", "威科夫过渡应放行（老罗 2026-12-01 20:12：判断不清就走均线）")
+    chk(g["wy_neutral"] is True, "过渡要标 wy_neutral")
+    chk(any("中性放行" in x for x in g["oks"]), "过渡理由必须写明中性放行")
+    chk(summary_line(g) == "通过·威过渡", "过渡短句必须标出来")
 
     g = judge(RS_UNK, {"stage": "markup", "stage_cn": "上涨"})
     chk(g["verdict"] == "unknown", "RS 未验证应 unknown")
@@ -263,7 +292,7 @@ def _selftest():
     chk(summary_line(judge(RS_PASS, {"stage": "markup"})) == "通过", "短句·通过")
     chk(summary_line(judge(RS_DENY, {"stage": "markup"})).startswith("否·板块后排"), "短句·后排")
     chk("派发" in summary_line(judge(RS_PASS, {"stage": "distribution"})), "短句·派发")
-    chk(summary_line(judge(RS_PASS, {"stage": "transition"})).startswith("未验证"), "短句·未验证")
+    chk(summary_line(judge(RS_PASS, {"stage": "markdown"})).startswith("未验证"), "短句·未验证")
 
     # ── 第三条：均线生命周期（life=None 向后兼容，不得改变旧结论）──────────
     LIFE_UP = {"ok": True, "allow_long": True, "stage": "uptrend", "tier": 1,
@@ -311,6 +340,23 @@ def _selftest():
         "短句·不在均线上方")
     chk("均线" in summary_line(judge(RS_PASS, {"stage": "markup"}, LIFE_UNK)),
         "短句·均线未验证")
+
+    # ── 过渡 × 均线：过渡只是「不否决」，不是「能替代均线」────────────────
+    chk(judge(RS_PASS, {"stage": "transition", "stage_cn": "过渡"},
+              LIFE_FLAT)["verdict"] == "deny",
+        "过渡不得豁免均线闸（P3 仍 deny）")
+    chk(judge(RS_PASS, {"stage": "transition", "stage_cn": "过渡"},
+              LIFE_DOWN)["verdict"] == "deny",
+        "过渡不得豁免均线闸（P4 仍 deny）")
+    g = judge(RS_PASS, {"stage": "transition", "stage_cn": "过渡"}, LIFE_P2)
+    chk(g["verdict"] == "pass", "过渡 + P2 应 pass")
+    chk(summary_line(g) == "通过·P2次级+威过渡", "过渡+P2 两个降档标记都要出")
+    g = judge(RS_PASS, {"stage": "transition", "stage_cn": "过渡"}, LIFE_UP)
+    chk(g["verdict"] == "pass" and summary_line(g) == "通过·威过渡", "过渡 + P1 应 pass 且标过渡")
+
+    # 下跌仍 unknown（老罗只放过渡，未放开 markdown）
+    chk(judge(RS_PASS, {"stage": "markdown", "stage_cn": "下跌"}, LIFE_UP)["verdict"]
+        == "unknown", "markdown 仍 unknown，不得顺手放开")
 
     print("entry_gate 自检通过：%d 项" % ok)
 
