@@ -5981,7 +5981,8 @@ def attach_higher_ride(result, bars):
     return result
 
 
-def plan_entry(bars, ev, sym=None, *, market_regime_enabled=True, regime_index=None):
+def plan_entry(bars, ev, sym=None, *, market_regime_enabled=True, regime_index=None,
+               ma_lifecycle_enabled=True):
     """公开入口：`_plan_entry_core` 的结果再套各层闸门。
 
     ★ `sym` 用于永久黑名单的**出口兜底**（CLI 已在 player入口拦截，这里防的是
@@ -5989,6 +5990,10 @@ def plan_entry(bars, ev, sym=None, *, market_regime_enabled=True, regime_index=N
     ★ `market_regime_enabled`（默认开，老罗 2026-10-15 拍板）：市场状态闸门 ——
     宽基 MA10/MA20 三态 + 个股 RS 脱钩检测，宽基向下时 RS 强（龙头/防御）豁免、不误杀。
     `regime_index` 可显式覆盖宽基基准（如已知属中证1000→sh000852）。
+    ★ `ma_lifecycle_enabled`（默认开，老罗 2026-12-01 拍板·冲突以新规则为主）：
+    均线生命周期四阶段方向主闸 —— 日线 MA50/150/200 + 周线 MA10/30/40 双确认阶段2
+    才放行做多；阶段1/3观望、阶段4空仓/做空一律禁开新多。战法买点仍要给，但被压 recommend。
+    样本不足/取数失败 ⇒ unknown 放行（不误杀）。回测/对照可用本开关关闭。
     """
     result = apply_top_signal_gate(_plan_entry_core(bars, ev), bars, ev, _TOP_VETO)
     result = TS_TOP.apply_month_blacklist(result, bars)
@@ -6015,6 +6020,14 @@ def plan_entry(bars, ev, sym=None, *, market_regime_enabled=True, regime_index=N
         mkt = compute_market_regime(sym, bars, enabled=market_regime_enabled,
                                     regime_index=regime_index)
         result = apply_market_regime_gate(result, mkt, enabled=market_regime_enabled)
+    except Exception:
+        pass
+    # ★ 均线生命周期方向主闸（老罗 2026-12-01：日线+周线双确认，冲突以新规则为主）
+    #   放在 regime 之后、可执行带之前：战法买点照常算，但被方向闸压 recommend/mode。
+    #   独立取 330 根（主链只给 60~140），样本不足 unknown 自然放行。
+    try:  # 闸异常不该让主流程崩（fail-open）
+        from gates.ma_lifecycle import apply_lifecycle_gate
+        result = apply_lifecycle_gate(result, bars, sym=sym, enabled=ma_lifecycle_enabled)
     except Exception:
         pass
     # ★ A+B（2026-11-05）：所有接管/改道/regime 闸门都跑完之后再挂可执行带与追价授权，

@@ -1561,6 +1561,9 @@ def main(argv=None):
                          "完整分档买价/股数见报告「趋势转换分步试仓」卡片。")
     ap.add_argument("--no-pulse", action="store_true",
                     help="关闭市场脉搏缩仓（默认开：只缩放仓位、不否决开仓）")
+    ap.add_argument("--no-lifecycle", action="store_true",
+                    help="关闭均线生命周期方向闸（默认开：日线50/150/200+周线10/30/40"
+                         "双确认阶段2才放行做多，冲突以新规则为主）")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--quality", action="store_true",
                     help="接入标的质量闸（默认关！老罗 2026-10-09 14:26 定调："
@@ -1671,6 +1674,14 @@ def main(argv=None):
         except Exception as e:
             ch = {"action": None, "source": None, "why": "通道取数失败：%s" % e}
         d = apply_channel_handoff(d, ch, account=args.account)
+    # ★ 均线生命周期方向主闸（老罗 2026-12-01：日线+周线双确认，冲突以新规则为主）
+    #   挂在 decide() 出口而非核心函数，不改现有回归结构；样本不足/异常 ⇒ 放行。
+    if not getattr(args, "no_lifecycle", False):
+        try:
+            from gates.ma_lifecycle import apply_lifecycle_to_session
+            d = apply_lifecycle_to_session(d, args.code, daily_bars=daily_bars)
+        except Exception:
+            pass
     d["plan_src"] = plan_src
     if stage_weight is not None:
         d["stage"] = args.stage

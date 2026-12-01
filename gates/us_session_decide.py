@@ -1837,6 +1837,9 @@ def main(argv=None):
     ap.add_argument("--atr", type=float, default=None, help="日 ATR14；不给则用 sina 日线算")
     ap.add_argument("--account", type=float, default=DEFAULT_ACCOUNT)
     ap.add_argument("--risk-scale", type=float, default=1.0)
+    ap.add_argument("--no-lifecycle", action="store_true",
+                    help="关闭均线生命周期方向闸（默认开：日线50/150/200+周线10/30/40"
+                         "双确认阶段2才放行做多，冲突以新规则为主）")
     ap.add_argument("--no-pulse", action="store_true",
                     help="关闭市场脉搏缩仓（默认开：只缩放仓位、不否决开仓）")
     ap.add_argument("--asof", default=None,
@@ -1967,6 +1970,15 @@ def main(argv=None):
                   daily_bars=(stats or {}).get("bars"),
                   quote_fresh=_quote_fresh,
                   quote_note=day.get("quote_note") or "")
+    # ★ 均线生命周期方向主闸（老罗 2026-12-01：日线50/150/200 + 周线10/30/40 双确认）
+    #   挂在 decide_us() 出口，不改核心回归结构；样本不足/异常 ⇒ 放行。
+    if not getattr(args, "no_lifecycle", False):
+        try:
+            from gates.ma_lifecycle import apply_lifecycle_to_session
+            d = apply_lifecycle_to_session(d, args.symbol,
+                                           daily_bars=(stats or {}).get("bars"))
+        except Exception:
+            pass
     d["plan_src"] = plan_src
     d["intraday_source"] = args.source
     d["night_quote"] = _nq
