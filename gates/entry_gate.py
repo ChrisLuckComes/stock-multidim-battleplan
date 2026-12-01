@@ -26,14 +26,18 @@
    实测后 20% 组 −0.58%/−0.68%、20~40% 组 −0.19%/−0.18%（趋势票池内）。
 ② **威科夫不是派发**（`gates/wyckoff_stage.py`）
    派发单维 −15.30%/胜率 0%（任何趋势背景都负，见 `bt_chip_drain_exempt` 分层表）。
-   ⚑ **过渡（transition）= unknown ⇒ 中性放行**（老罗 2026-12-01 20:12：「过渡就是 unknown，
-   判断不清楚就走均线系统，应该 B」）。语义：威科夫没给出方向时**不得由它否决**，
-   判定权交给均线闸——但过渡也不加分，均线不合格照样 deny。
+   ⚑ **唯一能否决的阶段只有派发；过渡与下跌都中性放行**（老罗 2026-12-01 20:12「过渡就是
+   unknown，判断不清楚就走均线系统，应该 B」→ 20:55「markdown 也可以走均线系统判断」）。
+   语义：威科夫没给出方向（或给出的方向不与均线系统同维）时**不得由它否决**，判定权交给
+   均线闸——但中性放行也不加分，均线不合格照样 deny。
    实证 `research/bt_wy_transition_2026-12-01.py`（19076 样本，超额 = 减同日全池均值）：
    过渡 −1.36% / 吸筹 −1.85% / 上涨 −4.26% / 下跌 +0.08% / 派发 −8.39%——
-   过渡的超额优于吸筹与上涨，「没标签」当否决理由在数据上站不住。⚠ 单窗口
-   （个股日线仅 346 根），只支撑「过渡不该被否决」，不支撑「过渡优于吸筹」。
-   下跌（markdown）**未放开**：中期 −0.56%、只有短线反抽 alpha ⇒ 仍 unknown。
+   除派发外各阶段差异远小于派发，且「上涨 −4.26%」比「下跌 +0.08%」更差（涨完=追高）
+   ⇒ 威科夫阶段对未来收益几乎没有正向排序能力，**只能排雷，不能做正向筛选**。
+   ⚠ 单窗口（个股日线仅 346 根），只支撑「不该被否决」，不支撑阶段间优劣排序。
+   结构上也支持放开下跌：`markdown` 的判据是 pos250≤40 + **MA200 20日斜率 ≤ −2%** + 无需求信号，
+   与均线闸 P1（MA50>MA150>MA200 且周线多头排列）并不互斥——年线还在下行、均线已翻多，
+   正是「底部反转第一波」，把它一刀切掉反而漏掉最早期的一段。
 ③ **均线生命周期 日线+周线 在短均线上方**（`gates/ma_lifecycle.py`）
    老罗 2026-12-01：「一起简简单单用威科夫 + 这套新均线系统快速判断能不能做多」。
    **两档通过，不是一档**（同日追加：「多头排列不做严格要求，区分优先级，
@@ -47,7 +51,7 @@
 
 组合：三条都验证通过 ⇒ `pass`；任一否决 ⇒ `deny`；其余 ⇒ `unknown`
 （**不否决也不放行** —— 未验证就不假装通过，与「算不出的数据不得用于否决」同纪律）。
-⚑ 威科夫过渡虽在 `unk` 的语义里，但**不阻塞 pass**（中性放行），`unk` 只用来提示
+⚑ 威科夫过渡/下跌虽在 `unk` 的语义里，但**不阻塞 pass**（中性放行），`unk` 只用来提示
 「这条没给方向」，它不会单独把结论压成 unknown。
 
 ⚑ `life=None`（第三参数缺省）= 未接入，**完全不参与**（向后兼容，旧调用/旧 jsonl 结论不变）。
@@ -71,15 +75,17 @@ VERDICT_CN = {"pass": "通过", "deny": "否决", "unknown": "未验证"}
 #: 威科夫「正向证据」：吸筹 / 上涨。
 WY_OK = ("accumulation", "markup")
 WY_BAD = ("distribution",)
-WY_WEAK = ("markdown",)
-#: 威科夫「无方向」：过渡。⚑ 老罗 2026-12-01 20:12「过渡就是 unknown，判断不清楚就
-#: 走均线系统，应该 B」⇒ **中性放行**，既不当否决也不当阻塞，只有均线闸能否决它。
+#: 威科夫「无方向 ⇒ 中性放行」：过渡 / 下跌。⚑ 老罗 2026-12-01 20:12「过渡就是
+#: unknown，判断不清楚就走均线系统，应该 B」；20:55 追加「markdown 也可以走均线系统判断」。
+#: 语义：**威科夫唯一能否决的阶段只有派发**，其余阶段要么给正向证据、要么不表态，
+#: 不表态的判定权整条交给均线闸（均线闸不放行照样 deny）。
 #: 实证（`research/bt_wy_transition_2026-12-01.py`，19076 样本，超额 = 减同日全池均值）：
 #: 过渡 −1.36% / 吸筹 −1.85% / 上涨 −4.26% / 下跌 +0.08% / 派发 −8.39%——
-#: 过渡的超额还优于吸筹与上涨，把「没标签」当否决理由在数据上站不住。
+#: 除派发外各阶段超额差异远小于派发，且「上涨 −4.26%」比「下跌 +0.08%」更差（涨完=追高），
+#: 说明威科夫阶段对未来收益几乎没有正向排序能力，只能做排雷，不能做正向筛选。
 #: ⚠ 该实证只有**单窗口**（库里个股日线 346 根，四个时点全落 2026-08~11），
-#: 不足以支撑「过渡优于吸筹」的绝对结论，只支撑「过渡不该被否决」。
-WY_NEUTRAL = ("transition",)
+#: 只支撑「不该被否决」，不支撑任何阶段间的优劣排序。
+WY_NEUTRAL = ("transition", "markdown")
 
 #: 文案里的实测数字（改判据必须同步改这里，别让报告说旧数）
 NUM_POISON = "派发单维 −15.30%/胜率 0%（任何趋势背景都负）"
@@ -134,10 +140,8 @@ def judge(rs=None, wy=None, life=None):
     elif ws in WY_OK:
         oks.append("威科夫 %s" % wy_cn)
     elif wy_neutral:
-        # ⚑ 老罗 2026-12-01 20:12：过渡 = unknown，判断不清就交给均线系统 ⇒ 中性放行
-        oks.append("威科夫 %s（无方向·中性放行，判定交给均线系统）" % wy_cn)
-    elif ws in WY_WEAK:
-        unk.append("威科夫 %s（只有短线反抽 alpha，中期 −0.56%%）" % wy_cn)
+        # ⚑ 老罗 2026-12-01 20:12 / 20:55：过渡与下跌都不表态 ⇒ 中性放行，判定交给均线系统
+        oks.append("威科夫 %s（不表态·中性放行，判定交给均线系统）" % wy_cn)
     elif ws:
         unk.append("威科夫 %s（无方向）" % wy_cn)
     else:
@@ -207,7 +211,8 @@ def describe(g, nd=2):
 
 
 def summary_line(g):
-    """短句（表格单元格用）：通过 / 通过·P2次级 / 通过·威过渡 / 否·板块后排 / 未验证·X。"""
+    """短句（表格单元格用）：通过 / 通过·P2次级 / 通过·威过渡 / 通过·威下跌 /
+    否·板块后排 / 未验证·X。"""
     g = g or {}
     v = _txt(g.get("verdict")) or "unknown"
     if v == "pass":
@@ -215,7 +220,8 @@ def summary_line(g):
         if g.get("life_tier") == 2:
             tags.append("P2次级")
         if g.get("wy_neutral"):
-            tags.append("威过渡")
+            # 中性放行要分清是哪种不表态：过渡（没方向）与下跌（有方向但交均线判）
+            tags.append("威下跌" if g.get("wy_stage") == "markdown" else "威过渡")
         return "通过·" + "+".join(tags) if tags else "通过"
     if v == "deny":
         tags = []
@@ -286,13 +292,15 @@ def _selftest():
     chk(g["is_gate"] is True, "必须自标闸门")
 
     g = judge(RS_PASS, {"stage": "markdown", "stage_cn": "下跌"})
-    chk(g["verdict"] == "unknown", "markdown 不进 pass（只有短线反抽）")
+    chk(g["verdict"] == "pass", "markdown 也中性放行（老罗 2026-12-01 20:55：走均线系统判断）")
+    chk(g["wy_neutral"] is True, "下跌要标 wy_neutral")
+    chk(summary_line(g) == "通过·威下跌", "下跌短句必须与过渡区分开")
 
     # 表格短句
     chk(summary_line(judge(RS_PASS, {"stage": "markup"})) == "通过", "短句·通过")
     chk(summary_line(judge(RS_DENY, {"stage": "markup"})).startswith("否·板块后排"), "短句·后排")
     chk("派发" in summary_line(judge(RS_PASS, {"stage": "distribution"})), "短句·派发")
-    chk(summary_line(judge(RS_PASS, {"stage": "markdown"})).startswith("未验证"), "短句·未验证")
+    chk(summary_line(judge(RS_PASS, {"stage": "unknown"})).startswith("未验证"), "短句·未验证")
 
     # ── 第三条：均线生命周期（life=None 向后兼容，不得改变旧结论）──────────
     LIFE_UP = {"ok": True, "allow_long": True, "stage": "uptrend", "tier": 1,
@@ -354,9 +362,18 @@ def _selftest():
     g = judge(RS_PASS, {"stage": "transition", "stage_cn": "过渡"}, LIFE_UP)
     chk(g["verdict"] == "pass" and summary_line(g) == "通过·威过渡", "过渡 + P1 应 pass 且标过渡")
 
-    # 下跌仍 unknown（老罗只放过渡，未放开 markdown）
-    chk(judge(RS_PASS, {"stage": "markdown", "stage_cn": "下跌"}, LIFE_UP)["verdict"]
-        == "unknown", "markdown 仍 unknown，不得顺手放开")
+    # ── 下跌 × 均线：与过渡同权，全交均线闸（老罗 2026-12-01 20:55）────────
+    chk(judge(RS_PASS, {"stage": "markdown", "stage_cn": "下跌"},
+              LIFE_FLAT)["verdict"] == "deny",
+        "下跌不得豁免均线闸（P3 仍 deny）")
+    chk(judge(RS_PASS, {"stage": "markdown", "stage_cn": "下跌"},
+              LIFE_DOWN)["verdict"] == "deny",
+        "下跌不得豁免均线闸（P4 仍 deny）")
+    g = judge(RS_PASS, {"stage": "markdown", "stage_cn": "下跌"}, LIFE_P2)
+    chk(g["verdict"] == "pass", "下跌 + P2 应 pass（走均线系统判断）")
+    chk(summary_line(g) == "通过·P2次级+威下跌", "下跌+P2 两个降档标记都要出")
+    g = judge(RS_PASS, {"stage": "markdown", "stage_cn": "下跌"}, LIFE_UP)
+    chk(g["verdict"] == "pass" and summary_line(g) == "通过·威下跌", "下跌 + P1 应 pass 且标下跌")
 
     print("entry_gate 自检通过：%d 项" % ok)
 

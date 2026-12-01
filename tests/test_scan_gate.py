@@ -45,9 +45,10 @@ RS_UNK = {"verdict": "unknown", "tier": "unknown", "tier_cn": "未定位",
     (RS_DENY, {"stage": "distribution", "stage_cn": "派发"}, "deny"),
     # ⚑ 过渡（无方向）⇒ 中性放行（老罗 2026-12-01 20:12：「判断不清楚就走均线系统」）
     (RS_PASS, {"stage": "transition", "stage_cn": "过渡"}, "pass"),
-    # markdown 只有短线反抽 alpha（中期 −0.56%）⇒ unknown（未放开）
-    (RS_PASS, {"stage": "markdown", "stage_cn": "下跌"}, "unknown"),
+    # ⚑ 下跌同理 ⇒ 中性放行（老罗 2026-12-01 20:55：「markdown 也可以走均线系统判断」）
+    (RS_PASS, {"stage": "markdown", "stage_cn": "下跌"}, "pass"),
     (RS_UNK, {"stage": "markup", "stage_cn": "上涨"}, "unknown"),
+    (RS_UNK, {"stage": "markdown", "stage_cn": "下跌"}, "unknown"),
 ])
 def test_judge_truth_table(rs, wy, expect):
     assert EG.judge(rs, wy)["verdict"] == expect
@@ -74,7 +75,9 @@ def test_summary_line_short_forms():
     assert "派发" in EG.summary_line(EG.judge(RS_PASS, {"stage": "distribution"}))
     # 过渡放行但必须自带标记，不得与「威科夫吸筹/上涨」的通过混称
     assert EG.summary_line(EG.judge(RS_PASS, {"stage": "transition"})) == "通过·威过渡"
-    assert EG.summary_line(EG.judge(RS_PASS, {"stage": "markdown"})).startswith("未验证")
+    # 下跌同样放行，且标记必须与过渡区分（一个是没方向，一个是有方向但交均线判）
+    assert EG.summary_line(EG.judge(RS_PASS, {"stage": "markdown"})) == "通过·威下跌"
+    assert EG.summary_line(EG.judge(RS_PASS, {"stage": "unknown"})).startswith("未验证")
 
 
 # ── ② gate_view 统一读取口 ──────────────────────────────────────────
