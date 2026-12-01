@@ -164,15 +164,20 @@ def test_annotate_gate_db_source_never_passes(monkeypatch):
 
 
 # ── ③-b 均线生命周期作为第三条必要条件（2026-12-01）──────────────────
-LIFE_UP = {"ok": True, "allow_long": True, "stage": "uptrend",
+#    P1 优先档（多头排列）×1.0 / P2 次级档（价在均线上）×0.6 都放行；
+#    P3 观望 / P4 空头排列 否决（老罗 2026-12-01 放宽：在均线之上就可做）
+LIFE_UP = {"ok": True, "allow_long": True, "stage": "uptrend", "tier": 1,
            "day": {"stage_cn": "上升趋势"}, "week": {"stage_cn": "上升趋势"}}
-LIFE_FLAT = {"ok": True, "allow_long": False, "stage": "transition",
+LIFE_P2 = {"ok": True, "allow_long": True, "stage": "above_ma", "tier": 2,
+           "size_scale": 0.6,
+           "day": {"stage_cn": "底部盘整"}, "week": {"stage_cn": "底部盘整"}}
+LIFE_FLAT = {"ok": True, "allow_long": False, "stage": "transition", "tier": 3,
              "day": {"stage_cn": "底部盘整"}, "week": {"stage_cn": "底部盘整"}}
 LIFE_UNK = {"ok": False, "allow_long": False, "stage": None, "day": {}, "week": {}}
 
 
 def test_annotate_gate_lifecycle_blocks_when_not_stage2(monkeypatch):
-    """威科夫「上涨」+ RS 前列，但均线非阶段2 ⇒ 仍 deny（冲突以新规则为主）。"""
+    """威科夫「上涨」+ RS 前列，但均线不在短均线上方（P3）⇒ 仍 deny。"""
     rows = [{"code": "603799", "name": "华友钴业"}]
     monkeypatch.setattr(SR, "assess_many", lambda codes, asof=None: {"603799": dict(RS_PASS)})
     monkeypatch.setattr(SS, "_wy_one", lambda code, name=None: {
@@ -181,7 +186,24 @@ def test_annotate_gate_lifecycle_blocks_when_not_stage2(monkeypatch):
     assert out[0]["gate"]["verdict"] == "deny"
     assert out[0]["gate"]["life_gate"] is False
     assert any("均线生命周期" in x for x in out[0]["gate"]["fails"])
-    assert "非上升趋势" in EG.summary_line(out[0]["gate"])
+    assert "不在均线上方" in EG.summary_line(out[0]["gate"])
+
+
+def test_annotate_gate_lifecycle_p2_passes_with_priority(monkeypatch):
+    """P2 次级档（价在 MA50/MA10 上方但未成多头排列）⇒ **pass**，且标优先级。
+
+    老罗 2026-12-01：「多头排列不做严格要求，区分优先级，在均线之上就可做，
+    优先级次于多头排列」⇒ P2 必须放行，但短句要与 P1 区分，不能混成「通过」。
+    """
+    rows = [{"code": "688187", "name": "时代电气"}]
+    monkeypatch.setattr(SR, "assess_many", lambda codes, asof=None: {"688187": dict(RS_PASS)})
+    monkeypatch.setattr(SS, "_wy_one", lambda code, name=None: {
+        "stage": "markup", "stage_cn": "上涨", "src": "tx", "life": dict(LIFE_P2)})
+    out = SS.annotate_gate(rows, asof="2026-12-01", verbose=False)
+    g = out[0]["gate"]
+    assert g["verdict"] == "pass", "P2 应放行（这是本轮放宽的核心）"
+    assert g["life_gate"] is True and g["life_tier"] == 2
+    assert EG.summary_line(g) == "通过·P2次级", "P2 不得与 P1 混成同一档"
 
 
 def test_annotate_gate_lifecycle_pass_needs_all_three(monkeypatch):

@@ -26,9 +26,16 @@
    实测后 20% 组 −0.58%/−0.68%、20~40% 组 −0.19%/−0.18%（趋势票池内）。
 ② **威科夫不是派发**（`gates/wyckoff_stage.py`）
    派发单维 −15.30%/胜率 0%（任何趋势背景都负，见 `bt_chip_drain_exempt` 分层表）。
-③ **均线生命周期 日线+周线双确认阶段2**（`gates/ma_lifecycle.py`）
+③ **均线生命周期 日线+周线 在短均线上方**（`gates/ma_lifecycle.py`）
    老罗 2026-12-01：「一起简简单单用威科夫 + 这套新均线系统快速判断能不能做多」。
-   1 底部盘整 / 3 顶部形态 ⇒ 不做；4 下跌趋势 ⇒ 空仓或做空；样本不足 ⇒ unknown 不误杀。
+   **两档通过，不是一档**（同日追加：「多头排列不做严格要求，区分优先级，
+   在均线之上就可做，优先级次于多头排列」）：
+   - **P1 优先档** = 日线+周线双确认阶段2（三均线多头排列 + 价>短均 + 中长斜率>0）→ 通过，×1.0
+   - **P2 次级档** = 日线收盘>MA50 AND 周线收盘>MA10，但排列未成 → **也通过**，×0.6
+   - P3（不在均线上方 / 顶部形态）、P4（双空头排列）→ 否决
+   - 样本不足 → unknown，不误杀
+   ⚑ P2 是**放宽**：原来「非阶段2一律不做」已按老罗追加指令改掉；
+     但两条底线没松 —— 必须**双周期**都在短均线上方、且**顶部形态不进 P2**。
 
 组合：三条都验证通过 ⇒ `pass`；任一否决 ⇒ `deny`；其余 ⇒ `unknown`
 （**不否决也不放行** —— 未验证就不假装通过，与「算不出的数据不得用于否决」同纪律）。
@@ -118,16 +125,23 @@ def judge(rs=None, wy=None, life=None):
     #    life=None ⇒ 未接入，不参与（向后兼容）；只有显式传入才当必要条件。
     life_given = isinstance(life, dict)
     life_ok = None
+    life_tier = None
     if life_given:
         dcn = _txt(((life.get("day") or {})).get("stage_cn"))
         wcn = _txt(((life.get("week") or {})).get("stage_cn"))
-        if life.get("allow_long") is True:
+        tier = life.get("tier")
+        if life.get("allow_long") is True and tier in (None, 1, 2):
             life_ok = True
-            oks.append("均线生命周期 日线+周线双确认阶段2（上升趋势）")
+            life_tier = tier or 1        # 旧 dict 无 tier ⇒ 按 P1 处理（向后兼容）
+            if life_tier == 2:
+                oks.append("均线 P2 次级档（日线%s / 周线%s，价在 MA50/MA10 上方，"
+                           "但未成多头排列 ⇒ 可做、降档）" % (dcn or "?", wcn or "?"))
+            else:
+                oks.append("均线 P1 优先档（日线+周线多头排列，价在短均上方）")
         elif life.get("ok"):
             life_ok = False
-            fails.append("均线生命周期非阶段2（日线%s / 周线%s）—— 1/3/4 阶段不做多"
-                         % (dcn or "?", wcn or "?"))
+            fails.append("均线生命周期 P%s（日线%s / 周线%s）—— 不在均线上方，不做多"
+                         % (tier or "3/4", dcn or "?", wcn or "?"))
         else:
             unk.append("均线生命周期未验证（日线%s / 周线%s）"
                        % (dcn or "样本不足", wcn or "样本不足"))
@@ -151,6 +165,7 @@ def judge(rs=None, wy=None, life=None):
         "rs_verdict": rv, "wy_stage": ws,
         "life_stage": _txt(life.get("stage")) if life_given else None,
         "life_gate": life_ok,
+        "life_tier": life_tier,
         "is_gate": True,
     }
 
@@ -170,11 +185,11 @@ def describe(g, nd=2):
 
 
 def summary_line(g):
-    """短句（表格单元格用）：通过 / 否·板块后排 / 否·威科夫派发 / 未验证·X。"""
+    """短句（表格单元格用）：通过 / 通过·P2次级 / 否·板块后排 / 未验证·X。"""
     g = g or {}
     v = _txt(g.get("verdict")) or "unknown"
     if v == "pass":
-        return "通过"
+        return "通过·P2次级" if g.get("life_tier") == 2 else "通过"
     if v == "deny":
         tags = []
         if g.get("rs_verdict") == "deny":
@@ -182,7 +197,7 @@ def summary_line(g):
         if g.get("wy_stage") in WY_BAD:
             tags.append("威科夫派发")
         if g.get("life_gate") is False:
-            tags.append("非上升趋势")
+            tags.append("不在均线上方")
         return "否·" + "+".join(tags or ["闸门"])
     unk = g.get("unk") or []
     if not unk:
@@ -251,11 +266,14 @@ def _selftest():
     chk(summary_line(judge(RS_PASS, {"stage": "transition"})).startswith("未验证"), "短句·未验证")
 
     # ── 第三条：均线生命周期（life=None 向后兼容，不得改变旧结论）──────────
-    LIFE_UP = {"ok": True, "allow_long": True, "stage": "uptrend",
+    LIFE_UP = {"ok": True, "allow_long": True, "stage": "uptrend", "tier": 1,
                "day": {"stage_cn": "上升趋势"}, "week": {"stage_cn": "上升趋势"}}
-    LIFE_FLAT = {"ok": True, "allow_long": False, "stage": "transition",
+    LIFE_P2 = {"ok": True, "allow_long": True, "stage": "above_ma", "tier": 2,
+               "size_scale": 0.6,
+               "day": {"stage_cn": "底部盘整"}, "week": {"stage_cn": "底部盘整"}}
+    LIFE_FLAT = {"ok": True, "allow_long": False, "stage": "transition", "tier": 3,
                  "day": {"stage_cn": "底部盘整"}, "week": {"stage_cn": "底部盘整"}}
-    LIFE_DOWN = {"ok": True, "allow_long": False, "stage": "downtrend",
+    LIFE_DOWN = {"ok": True, "allow_long": False, "stage": "downtrend", "tier": 4,
                  "day": {"stage_cn": "下跌趋势"}, "week": {"stage_cn": "下跌趋势"}}
     LIFE_UNK = {"ok": False, "allow_long": False, "stage": None,
                 "day": {"stage_cn": None}, "week": {"stage_cn": None}}
@@ -268,9 +286,18 @@ def _selftest():
     chk(g["verdict"] == "pass", "三条都过应 pass")
     chk(g["life_gate"] is True, "life_gate 应为 True")
     chk(g["life_stage"] == "uptrend", "life_stage 应回写")
+    chk(g["life_tier"] == 1, "P1 应回写 life_tier=1")
+    chk(summary_line(g) == "通过", "P1 短句应为「通过」")
+
+    # ⚑ P2 次级档：价在均线上方但未成多头排列 ⇒ 也 pass，且必须标优先级
+    g = judge(RS_PASS, {"stage": "markup"}, LIFE_P2)
+    chk(g["verdict"] == "pass", "P2 次级档应 pass（老罗 2026-12-01 放宽）")
+    chk(g["life_gate"] is True and g["life_tier"] == 2, "P2 要回写 life_tier=2")
+    chk(any("P2" in x for x in g["oks"]), "P2 理由必须点名次级档")
+    chk(summary_line(g) == "通过·P2次级", "P2 短句必须与 P1 区分开")
 
     g = judge(RS_PASS, {"stage": "markup"}, LIFE_FLAT)
-    chk(g["verdict"] == "deny", "均线非阶段2应 deny（威科夫过也不放行）")
+    chk(g["verdict"] == "deny", "均线不在上方应 deny（威科夫过也不放行）")
     chk("均线生命周期" in g["fails"][0], "理由要点明均线")
     chk("底部盘整" in g["fails"][0], "理由要带出日线/周线阶段")
 
@@ -280,8 +307,8 @@ def _selftest():
     chk(g["verdict"] == "unknown", "均线样本不足应 unknown（不误杀）")
     chk("均线生命周期" in " ".join(g["unk"]), "unknown 要写均线")
 
-    chk("非上升趋势" in summary_line(judge(RS_PASS, {"stage": "markup"}, LIFE_FLAT)),
-        "短句·非上升趋势")
+    chk("不在均线上方" in summary_line(judge(RS_PASS, {"stage": "markup"}, LIFE_FLAT)),
+        "短句·不在均线上方")
     chk("均线" in summary_line(judge(RS_PASS, {"stage": "markup"}, LIFE_UNK)),
         "短句·均线未验证")
 

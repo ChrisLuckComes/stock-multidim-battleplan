@@ -13,6 +13,19 @@
     1，3阶段我们什么也不做。2阶段做多。4阶段空仓或者做空。」
   「日线+周线结合使用，如果满足这个形态，再找战法进场做多。」
   「和现有规则合并，如有冲突，以这个新规则为主。」
+  「对于均线多头排列，不做严格要求，而是区分优先级，在均线之上就可做，
+    优先级次于多头排列。」（2026-12-01 追加 ⇒ 本文件 P1/P2 分级）
+
+★★ 两档放行（2026-12-01 追加，替代原「阶段2硬门槛」）★★
+  P1 优先档 = 日线+周线双确认阶段2（三均线多头排列 + 收盘>MA短 + 中长斜率>0）
+              ⇒ 做多，仓位系数 1.0
+  P2 次级档 = 日线收盘>日线MA50 AND 周线收盘>周线MA10（双周期都在短均线上方），
+              但排列未成 / 斜率未转正 ⇒ **也可做多**，仓位系数 0.6，
+              优先级低于 P1；不是「等同阶段2」，报告/闸门都必须标优先级
+  P4 禁做   = 日线+周线双空头排列（价格在短均线下方，天然落不进 P2）⇒ 空仓/做空
+  其余      = 观望（底部盘整 / 顶部形态 / 混合）
+  ⚑ 原来「非阶段2一律不做」的口径已按老罗 2026-12-01 追加指令放宽为 P2 可做；
+    这是**放宽**不是取消：P2 仍要求双周期收盘在短均线上方，且降档。
 
 ★★ 定位（与 cycle_stage 标注层的区别，必须分清）★★
   cycle_stage  = 14 心理阶段，**标注层**，只导航不否决；
@@ -71,8 +84,18 @@ TOP_SEPARATION = 0.005
 STAGE_ACTIONS = {
     "bottom":    ("底部盘整", "观望·什么也不做", "none"),
     "uptrend":   ("上升趋势", "做多（仍须战法买点）", "long"),
+    "above_ma":  ("价在均线上", "做多（次级·降档，仍须战法买点）", "long_secondary"),
     "top":       ("顶部形态", "观望·什么也不做", "none"),
     "downtrend": ("下跌趋势", "空仓或做空", "flat_or_short"),
+}
+
+#: 优先级（老罗 2026-12-01：「区分优先级，在均线之上就可做，优先级次于多头排列」）
+#: scale 只是**建议**仓位系数，不在本模块内执行；按 0.6 降档是我给的初值，老罗可改。
+TIERS = {
+    1: {"key": "p1", "cn": "优先·多头排列", "action": "long", "scale": 1.0},
+    2: {"key": "p2", "cn": "次级·价在均线上", "action": "long_secondary", "scale": 0.6},
+    3: {"key": "p3", "cn": "观望·不做", "action": "none", "scale": 0.0},
+    4: {"key": "p4", "cn": "禁做·空头排列", "action": "flat_or_short", "scale": 0.0},
 }
 
 
@@ -125,13 +148,15 @@ def classify_single(bars, frame="day"):
     """单周期四阶段判定。bars: [{d,o,h,l,c,v}...] 旧→新。
 
     返回 {stage, stage_cn, action, action_cn, ma_short, ma_mid, ma_long,
-          slope_mid, slope_long, close, ok, reason}；样本不足 ok=False。
+          slope_short, slope_mid, slope_long, close, above_short, ok, reason}；
+    样本不足 ok=False。
     """
     ns, nm, nl = PERIODS[frame]
     need = max(nl + SLOPE_N, ns + SLOPE_N)
     out = {"stage": None, "ok": False, "frame": frame,
            "ma_short": None, "ma_mid": None, "ma_long": None,
-           "slope_mid": None, "slope_long": None, "close": None,
+           "slope_short": None, "slope_mid": None, "slope_long": None,
+           "close": None, "above_short": None,
            "reason": ""}
     if not bars or len(bars) < need:
         out["reason"] = "样本不足（%d < %d）" % (len(bars or []), need)
@@ -140,7 +165,7 @@ def classify_single(bars, frame="day"):
         closes = [float(b["c"]) for b in bars]
         close = closes[-1]
         ms, mm, ml = sma(closes, ns), sma(closes, nm), sma(closes, nl)
-        sm, sl = _slope(closes, nm), _slope(closes, nl)
+        ss, sm, sl = _slope(closes, ns), _slope(closes, nm), _slope(closes, nl)
     except (KeyError, TypeError, ValueError) as exc:
         out["reason"] = "字段异常：%s" % exc
         return out
@@ -148,7 +173,9 @@ def classify_single(bars, frame="day"):
         out["reason"] = "均线/斜率不足"
         return out
     out.update(ma_short=round(ms, 3), ma_mid=round(mm, 3), ma_long=round(ml, 3),
-               slope_mid=round(sm, 3), slope_long=round(sl, 3), close=round(close, 3))
+               slope_short=(None if ss is None else round(ss, 3)),
+               slope_mid=round(sm, 3), slope_long=round(sl, 3),
+               close=round(close, 3), above_short=bool(close > ms))
 
     bull = (ms > mm > ml) and close > ms and sm > 0 and sl > 0
     bear = (ms < mm < ml) and close < ms and sm < 0 and sl < 0
@@ -175,33 +202,63 @@ def classify_single(bars, frame="day"):
 
 
 def classify(bars, sym=None):
-    """日线 + 周线双确认（老罗 2026-12-01：「日线+周线结合使用」）。
+    """日线 + 周线双确认 + **优先级分级**（老罗 2026-12-01）。
 
-    放行条件：日线阶段2 AND 周线阶段2。
-    任一周期 unknown ⇒ 整体 unknown ⇒ 闸放行（不误杀，对齐仓库惯例）。
-    冲突以本规则为主：日线阶段2但周线非2 ⇒ 仍禁开（双确认未过）。
+    P1 优先档：日线阶段2 AND 周线阶段2（多头排列 + 价>短均 + 中长斜率>0）⇒ 可做，×1.0
+    P2 次级档：日线收盘>MA50 AND 周线收盘>MA10（双周期均在短均线上方），
+               但未成多头排列 ⇒ **也可做**，×0.6，优先级次于 P1
+    P4 禁做  ：日线+周线双空头排列 ⇒ 空仓或做空
+    其余     ：观望（底部盘整 / 顶部形态 / 单边在均线上 / 混合）
+
+    ⚑ 老罗 2026-12-01：「均线多头排列不做严格要求，在均线之上就可做，优先级次于
+      多头排列」⇒ P2 是**放行档**，不再因为「排列没成」一刀切禁开。
+    ⚑ 但仍守两条：① 必须**日线+周线都在短均线上方**（老罗原话「日线+周线结合使用」）；
+      ② **顶部形态不进 P2**（老罗原话「1、3 阶段什么也不做」）。
+    ⚑ 任一周期 unknown ⇒ 整体 unknown ⇒ 闸放行（不误杀，对齐仓库惯例）。
     """
     d = classify_single(bars, "day")
     w = classify_single(resample_weekly(bars), "week")
     all_ok = bool(d.get("ok") and w.get("ok"))
     both_up = all_ok and d["stage"] == "uptrend" and w["stage"] == "uptrend"
     both_down = all_ok and d["stage"] == "downtrend" and w["stage"] == "downtrend"
+    d_above, w_above = bool(d.get("above_short")), bool(w.get("above_short"))
+    above_both = all_ok and d_above and w_above
+    has_top = all_ok and "top" in (d["stage"], w["stage"])
+
+    tier = None
     if not all_ok:
         stage, action, verdict = None, "unknown", "日线/周线样本不足 ⇒ unknown，闸放行不误杀"
     elif both_up:
-        stage, action = "uptrend", "long"
-        verdict = "日线+周线双确认阶段2（上升趋势）⇒ 方向放行，再找战法买点"
+        tier, stage, action = 1, "uptrend", "long"
+        verdict = ("P1 优先档｜日线+周线双确认阶段2（多头排列）⇒ 方向放行（×1.0），"
+                   "再找战法买点")
     elif both_down:
-        stage, action = "downtrend", "flat_or_short"
-        verdict = "日线+周线双确认阶段4（下跌趋势）⇒ 空仓或做空，禁开新多"
+        tier, stage, action = 4, "downtrend", "flat_or_short"
+        verdict = "P4 禁做档｜日线+周线双空头排列 ⇒ 空仓或做空，禁开新多"
+    elif above_both and not has_top:
+        tier, stage, action = 2, "above_ma", "long_secondary"
+        verdict = ("P2 次级档｜日线收%.2f>MA50 %.2f 且 周线收%.2f>MA10 %.2f，但未成多头排列"
+                   "（日线%s / 周线%s）⇒ 可做，优先级次于多头排列（建议×%.1f）"
+                   % (d["close"], d["ma_short"], w["close"], w["ma_short"],
+                      d["stage_cn"], w["stage_cn"], TIERS[2]["scale"]))
     else:
-        stage, action = "transition", "none"
-        verdict = ("日线%s / 周线%s ⇒ 双确认未过，观望（1/3/混合阶段什么也不做）"
-                   % (d["stage_cn"], w["stage_cn"]))
+        tier, stage, action = 3, "transition", "none"
+        why = []
+        if not d_above:
+            why.append("日线收%.2f<MA50 %.2f" % (d["close"], d["ma_short"]))
+        if not w_above:
+            why.append("周线收%.2f<MA10 %.2f" % (w["close"], w["ma_short"]))
+        if has_top:
+            why.append("含顶部形态（3 阶段不做）")
+        verdict = ("P3 观望档｜日线%s / 周线%s ⇒ 不做多（%s）"
+                   % (d["stage_cn"], w["stage_cn"], "，".join(why) or "未在短均线上方"))
+
+    t = TIERS.get(tier) or {}
     return {
-        "stage": stage, "action": action, "allow_long": action == "long",
-        "verdict": verdict, "day": d, "week": w,
-        "ok": all_ok, "symbol": sym,
+        "stage": stage, "action": action, "allow_long": bool(tier in (1, 2)),
+        "tier": tier, "tier_key": t.get("key"), "tier_cn": t.get("cn"),
+        "size_scale": t.get("scale"), "verdict": verdict,
+        "day": d, "week": w, "ok": all_ok, "symbol": sym,
     }
 
 
@@ -229,8 +286,10 @@ def _fetch_long_bars(sym):
 def apply_lifecycle_gate(result, bars, sym=None, enabled=True, fetch=False):
     """挂到 plan_entry 出口的方向主闸：冲突时覆盖现役战法结论。
 
-    只做：① 挂 result["ma_lifecycle"]；② 双确认未过（含阶段1/3/4）时
-    把 recommend 压 False、mode→wait；③ 阶段4 额外标 short_allowed。
+    只做：① 挂 result["ma_lifecycle"]；② 不做多（P3/P4/unknown 之外）时
+    把 recommend 压 False、mode→wait；③ 阶段4 额外标 short_allowed；
+    ④ **P2 次级档放行但标降档**（`ma_lifecycle_tier2=True` +
+    `size_scale_lifecycle=0.6`，不改 qty，是否真降仓由调用方/老罗决定）。
     unknown（样本不足/取数异常）⇒ 不否决。闸放行 ≠ 买入授权。
 
     ⚑ `fetch`（默认 **False**）：传入 bars 不足 220 根时是否独立取 330 根。
@@ -260,6 +319,11 @@ def apply_lifecycle_gate(result, bars, sym=None, enabled=True, fetch=False):
     if not life.get("ok"):
         return result
     if life["allow_long"]:
+        if life.get("tier") == 2:
+            result["ma_lifecycle_tier2"] = True
+            result["size_scale_lifecycle"] = life.get("size_scale")
+            result["note"] = ("【均线 P2 次级档】%s｜%s"
+                              % (life["verdict"], result.get("note") or ""))
         return result
     if life["action"] == "flat_or_short":
         result["short_allowed"] = True
@@ -279,7 +343,8 @@ def apply_lifecycle_to_session(out, sym, daily_bars=None, fetch=True):
     """盘中链（session_decide / us_session_decide）出口适配闸。
 
     两链 decide() 输出 action ∈ {"能买","不买"}（无 recommend/mode），故单独适配：
-    双确认未过且原判「能买」⇒ 压成「不买」，冲突以新规则为主；
+    不做多（P3/P4/unknown 之外）且原判「能买」⇒ 压成「不买」，冲突以新规则为主；
+    **P2 次级档保持「能买」**，只在 reason 前加降档提示；
     unknown ⇒ 原样放行；阶段4 标 short_allowed。核心 decide() 不动，回归测试不受影响。
 
     ⚑ `fetch` 默认 **True**：盘中链 daily_bars 通常只有 60~80 根，不足 220，
@@ -296,14 +361,21 @@ def apply_lifecycle_to_session(out, sym, daily_bars=None, fetch=True):
         life = classify(use, sym=sym)
         life["bars_n"] = len(use)
         out["ma_lifecycle"] = life
-        if not life.get("ok") or life["allow_long"]:
+        if not life.get("ok"):
+            return out
+        if life["allow_long"]:
+            if life.get("tier") == 2:
+                out["ma_lifecycle_tier2"] = True
+                out["size_scale_lifecycle"] = life.get("size_scale")
+                out["reason"] = ("均线 P2 次级档（%s）｜%s"
+                                 % (life["verdict"], out.get("reason") or ""))
             return out
         if life["action"] == "flat_or_short":
             out["short_allowed"] = True
         if out.get("action") == "能买":
             out["action"] = "不买"
             out["ma_lifecycle_veto"] = True
-            out["reason"] = ("均线生命周期闸·%s（日线+周线双确认未过，冲突以本规则为主）。"
+            out["reason"] = ("均线生命周期闸·%s（日线+周线未放行，冲突以本规则为主）。"
                              "｜原判：%s" % (life["verdict"], out.get("reason") or ""))
     except Exception as exc:                      # noqa: BLE001
         out["ma_lifecycle"] = {"ok": False, "reason": "判定异常：%s" % exc}
@@ -311,7 +383,7 @@ def apply_lifecycle_to_session(out, sym, daily_bars=None, fetch=True):
 
 
 def _selftest():
-    """合成四阶段：周线需 40+20=60 根 ⇒ 日线造 600 根（≈86 周）。"""
+    """合成四阶段 + P2 次级档。周线需 40+20=60 根 ⇒ 日线造 600 根（≈86 周）。"""
     import math
 
     def mk(days, fn):
@@ -325,6 +397,16 @@ def _selftest():
     def top_path(i):
         # 长期上涨后急跌回落到长期均线附近：均线仍多、价格已破短均
         return 10.0 + 0.10 * i if i < 590 else max(60.0, 69.0 - (i - 590) * 3.0)
+
+    def p2_path(i):
+        # 长期下跌 → 低位窄幅震荡（三线仍非多头排列）→ 最后急拉到 MA50 上方
+        # 语义：价格在短均线上方、但趋势结构没转多 ⇒ 正是 P2 次级档
+        if i < 500:
+            return 100.0 - 0.13 * i
+        if i < 580:
+            return 35.0 + 2.5 * math.sin((i - 500) / 9.0)
+        base = 35.0 + 2.5 * math.sin((580 - 500) / 9.0)
+        return base + (i - 579) * 0.5
 
     n = 600
     cases = [
@@ -343,6 +425,30 @@ def _selftest():
             ok = False
         print("[%s] want=%-10s day=%-10s week=%-10s  %s" %
               (flag, want, d["stage"], w["stage"], d["reason"]))
+
+    # P2：双周期都在短均线上方，但未成多头排列 ⇒ 放行且降档
+    p2 = classify(mk(n, p2_path), sym="P2")
+    p2ok = (p2.get("tier") == 2 and p2["allow_long"] is True
+            and p2.get("size_scale") == 0.6)
+    print("[%s] P2 反抽站上短均: tier=%s allow_long=%s scale=%s | %s" %
+          ("OK" if p2ok else "FAIL", p2.get("tier"), p2["allow_long"],
+           p2.get("size_scale"), p2["verdict"]))
+    ok = ok and p2ok
+
+    # P1 的 tier 必须是 1、scale 1.0（回归：分级不能把多头排列降级）
+    p1 = classify(mk(n, lambda i: 10.0 + 0.08 * i), sym="P1")
+    p1ok = p1.get("tier") == 1 and p1["allow_long"] is True and p1.get("size_scale") == 1.0
+    print("[%s] P1 多头排列: tier=%s scale=%s" %
+          ("OK" if p1ok else "FAIL", p1.get("tier"), p1.get("size_scale")))
+    ok = ok and p1ok
+
+    # P4 的 tier 必须是 4 且不放行
+    p4 = classify(mk(n, lambda i: 90.0 - 0.08 * i), sym="P4")
+    p4ok = p4.get("tier") == 4 and p4["allow_long"] is False
+    print("[%s] P4 空头排列: tier=%s allow_long=%s" %
+          ("OK" if p4ok else "FAIL", p4.get("tier"), p4["allow_long"]))
+    ok = ok and p4ok
+
     short = classify_single(mk(100, lambda i: 10 + 0.05 * i), "day")
     print("[%s] 样本不足 ⇒ ok=%s（闸应放行）" %
           ("OK" if not short["ok"] else "FAIL", short["ok"]))
@@ -379,15 +485,17 @@ def main():
         print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
     else:
         print("=== 均线生命周期 · %s ===" % (a.code or "?"))
-        print("综合：%s ｜ 动作：%s ｜ allow_long=%s" %
-              (res["verdict"], res["action"], res["allow_long"]))
+        print("综合：%s ｜ tier=%s（%s）｜ 动作：%s ｜ allow_long=%s ｜ 建议仓位×%s" %
+              (res["verdict"], res.get("tier"), res.get("tier_cn") or "unknown",
+               res["action"], res["allow_long"], res.get("size_scale")))
         for k in ("day", "week"):
             s = res[k]
-            print("  %-4s %-6s MA%s/MA%s/MA%s = %s/%s/%s  斜率 %s%%/%s%%  收%s" %
+            print("  %-4s %-6s MA%s/MA%s/MA%s = %s/%s/%s  斜率 %s%%/%s%%  收%s  在MA%d上方=%s" %
                   (k, s.get("stage_cn") or "样本不足",
                    PERIODS[k][0], PERIODS[k][1], PERIODS[k][2],
                    s.get("ma_short"), s.get("ma_mid"), s.get("ma_long"),
-                   s.get("slope_mid"), s.get("slope_long"), s.get("close")))
+                   s.get("slope_mid"), s.get("slope_long"), s.get("close"),
+                   PERIODS[k][0], s.get("above_short")))
             print("       %s" % s.get("reason"))
     return 0
 

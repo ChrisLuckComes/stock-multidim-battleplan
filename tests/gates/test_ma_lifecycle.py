@@ -52,6 +52,24 @@ def _top(n=600):
                  else max(60.0, 69.0 - (i - 590) * 3.0))
 
 
+def _above_ma(n=600):
+    """P2 次级档样本：长期下跌 → 低位窄幅震荡（三线仍非多头排列）→ 尾段拉到 MA50 上方。
+
+    语义＝老罗 2026-12-01 追加档：「在均线之上就可做，优先级次于多头排列」。
+    """
+    import math
+
+    def path(i):
+        if i < 500:
+            return 100.0 - 0.13 * i
+        if i < 580:
+            return 35.0 + 2.5 * math.sin((i - 500) / 9.0)
+        base = 35.0 + 2.5 * math.sin((580 - 500) / 9.0)
+        return base + (i - 579) * 0.5
+
+    return _bars(n, path)
+
+
 # ── 周期参数 ──────────────────────────────────────────────────────────────
 def test_periods_match_rule():
     assert PERIODS["day"] == (50, 150, 200)
@@ -105,6 +123,38 @@ def test_both_up_allow_long():
     r = classify(_uptrend())
     assert r["ok"] and r["allow_long"] and r["stage"] == "uptrend"
     assert r["day"]["stage"] == "uptrend" and r["week"]["stage"] == "uptrend"
+    assert r["tier"] == 1 and r["size_scale"] == 1.0, "多头排列必须留在 P1 优先档"
+
+
+def test_p2_above_ma_also_allows_long():
+    """⚑ 老罗 2026-12-01 放宽：价在均线之上就可做，只是优先级次于多头排列。
+
+    双周期收盘都在短均线上方、但三线未成多头排列 ⇒ tier=2、allow_long=True、
+    建议仓位 ×0.6。这条不成立就等于放宽没落地。
+    """
+    r = classify(_above_ma())
+    assert r["ok"], r["verdict"]
+    assert r["day"]["above_short"] and r["week"]["above_short"], \
+        "P2 样本必须日线周线都在短均线上方"
+    assert r["stage"] == "above_ma" and r["tier"] == 2
+    assert r["allow_long"] is True, "P2 必须放行（这是本轮放宽的核心）"
+    assert r["size_scale"] == 0.6, "P2 要降档，不能与 P1 同权"
+    assert "P2 次级档" in r["verdict"]
+
+
+def test_p2_requires_both_frames_above():
+    """只日线在均线上、周线在 MA10 下方 ⇒ 不给 P2（双周期底线没松）。"""
+    # 长期下跌末端急拉：日线站上 MA50，但周线 MA10 还没收上去
+    def path(i):
+        return 100.0 - 0.16 * i if i < 596 else 100.0 - 0.16 * 596 + (i - 595) * 0.9
+    r = classify(_bars(600, path))
+    assert r["tier"] != 2, "周线未站上 MA10 时不得进 P2"
+
+
+def test_p4_stays_blocked():
+    r = classify(_downtrend())
+    assert r["tier"] == 4 and r["allow_long"] is False
+    assert r["size_scale"] == 0.0
 
 
 def test_mixed_blocks_long():
@@ -149,6 +199,17 @@ def test_gate_allow_on_uptrend(monkeypatch):
     assert g["ma_lifecycle"]["allow_long"] is True
 
 
+def test_gate_p2_keeps_recommend_but_marks_tier2(monkeypatch):
+    """P2 放行 ≠ 等同 P1：recommend 保留，但必须挂降档标记与仓位系数。"""
+    bars = _above_ma()
+    monkeypatch.setattr("gates.ma_lifecycle._fetch_long_bars", lambda sym: [])
+    g = apply_lifecycle_gate(_gate_result(), bars, sym="000000")
+    assert g["recommend"] is True and g["mode"] == "platform_break"
+    assert g["ma_lifecycle_tier2"] is True
+    assert g["size_scale_lifecycle"] == 0.6
+    assert "P2 次级档" in g["note"]
+
+
 def test_gate_downtrend_marks_short(monkeypatch):
     bars = _downtrend()
     monkeypatch.setattr("gates.ma_lifecycle._fetch_long_bars", lambda sym: [])
@@ -188,6 +249,16 @@ def test_session_adapter_allow(monkeypatch):
     out = {"action": "能买", "reason": "原判能买"}
     r = apply_lifecycle_to_session(out, "000000", daily_bars=_uptrend())
     assert r["action"] == "能买" and not r.get("ma_lifecycle_veto")
+
+
+def test_session_adapter_p2_still_buys(monkeypatch):
+    """P2 次级档：盘中链不得压成「不买」，但 reason 要标出降档。"""
+    monkeypatch.setattr("gates.ma_lifecycle._fetch_long_bars", lambda sym: [])
+    out = {"action": "能买", "reason": "原判能买"}
+    r = apply_lifecycle_to_session(out, "000000", daily_bars=_above_ma())
+    assert r["action"] == "能买" and not r.get("ma_lifecycle_veto")
+    assert r["ma_lifecycle_tier2"] is True
+    assert "P2 次级档" in r["reason"]
 
 
 def test_session_adapter_unknown_passthrough(monkeypatch):
