@@ -253,12 +253,55 @@ def _resolve_vol_mult(code, qt_row, last_v, last_close):
     return 1.0 if str(code).strip().startswith(("688", "689")) else 100.0
 
 
+# ── A 股前复权端点链（2026-12-01 修：旧端点 501 ⇒ 威科夫双通过连续 5 日归零）──
+# 旧 web.ifzq.gtimg.cn 自 2026-11 起对 n>=140 稳定 HTTP 501（market_regime 已注明），
+# 新 proxy.finance.qq.com/ifzqgtimg/.../newfqkline/get 是同家腾讯前复权接口，
+# 实测 n=640 返回 641 根 qfqday，字段顺序与 qt[37] 成交额对拍口径完全一致。
+# ⚑ 两跳都必须前复权同源：禁把新浪(不复权)/本地库掺进这条链 —— scr_sweep 会
+#   把 src=db 的阶段降 unknown（防跨源假 pass），混源放行等于制造假 pass。
+#   全失败才返回 []，由上游 fail-closed。
+TX_FQ_ENDPOINTS = (
+    ("old", "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"),
+    ("new", "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"),
+)
+
+
+def _parse_fqkline(txt, sym, code):
+    """解析腾讯 qfqday 响应 → [{d,o,h,l,c,v}]（v 统一「股」）；无有效行返回 []。"""
+    node = json.loads(txt)["data"][sym]
+    rows = node.get("qfqday") or node.get("day") or []
+    if not rows:
+        return []
+    qt_map = node.get("qt") or {}
+    qt_row = qt_map.get(sym) if isinstance(qt_map, dict) else None
+    # 用最后一根有效 bar 对拍反解单位（停牌当日 v=0 时往前找一根）
+    probe = None
+    for r in reversed(rows):
+        try:
+            if len(r) >= 6 and float(r[5]) > 0 and float(r[2]) > 0:
+                probe = r
+                break
+        except (ValueError, TypeError, IndexError):
+            continue
+    mult = _resolve_vol_mult(
+        code, qt_row,
+        float(probe[5]) if probe else 0.0,
+        float(probe[2]) if probe else 0.0,
+    )
+    return [{"d": r[0], "o": float(r[1]), "c": float(r[2]),
+             "h": float(r[3]), "l": float(r[4]),
+             "v": float(r[5]) * mult} for r in rows]
+
+
 def fetch_stock_bars(code, n=140):
     """个股日线 → [{d,o,h,l,c,v}]（旧→新），失败返回 []。★ v 单位统一为「股」。
 
     市场分流（老罗 2026-10-15 实测修正）：A 股走腾讯前复权日K；美股 ticker 走
     bars_source.us_quote 三级链路 —— 腾讯美股日K只回稀疏快照（实测 n=140 仅得
     1~2 根），强度判定要 25+ 根，只有项目既有美股链路能给满。
+
+    ⚑ A 股两跳链（2026-12-01）：旧端点 501 ⇒ 自动切腾讯新端点 newfqkline；
+      两跳都失败才返回 []。两跳同为腾讯前复权，与 scr_sweep 的单票报告口径一致。
 
     ⚑ 成交量量纲（2026-11-24 修）：腾讯 qfqday 对科创板返回「股」、对主板/创业板
     返回「手」，**必须反解后统一乘成「股」**，才与 bars_source / 本地 db 同口径。
@@ -274,39 +317,17 @@ def fetch_stock_bars(code, n=140):
         except Exception:
             return []
     sym = _tencent_prefix(code)
-    url = (f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
-           f"?param={sym},day,,,{n},qfq")
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        txt = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "ignore")
-        node = json.loads(txt)["data"][sym]
-        rows = node.get("qfqday") or node.get("day") or []
-        if not rows:
-            return []
-        qt_map = node.get("qt") or {}
-        qt_row = qt_map.get(sym) if isinstance(qt_map, dict) else None
-        # ★ 用最后一根有效 bar 对拍反解单位（停牌当日 v=0 时往前找一根）
-        probe = None
-        for r in reversed(rows):
-            try:
-                if len(r) >= 6 and float(r[5]) > 0 and float(r[2]) > 0:
-                    probe = r
-                    break
-            except (ValueError, TypeError, IndexError):
-                continue
-        mult = _resolve_vol_mult(
-            c, qt_row,
-            float(probe[5]) if probe else 0.0,
-            float(probe[2]) if probe else 0.0,
-        )
-        bars = []
-        for r in rows:
-            bars.append({"d": r[0], "o": float(r[1]), "c": float(r[2]),
-                         "h": float(r[3]), "l": float(r[4]),
-                         "v": float(r[5]) * mult})
-        return bars
-    except Exception:
-        return []
+    for _tag, base in TX_FQ_ENDPOINTS:
+        url = f"{base}?param={sym},day,,,{n},qfq"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            txt = urllib.request.urlopen(req, timeout=15).read().decode("utf-8", "ignore")
+            bars = _parse_fqkline(txt, sym, c)
+            if bars:
+                return bars
+        except Exception:
+            continue
+    return []
 
 
 def main():
