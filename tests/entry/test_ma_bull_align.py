@@ -123,13 +123,15 @@ def plan_of(rows, ticker="688999"):
     bars = _bars(rows)
     ev, bb, meta = R.build_ev(bars, drop_live=False, ticker=ticker)
     assert ev is not None, "build_ev 失败：%s" % meta
-    return R.plan_entry(bb, ev)
+    # 本文件测「均线多头排列补位」这一战法本身，与它无关的闸一律隔离：
+    # 均线生命周期闸（gates/ma_lifecycle.py）单独由 tests/gates/test_ma_lifecycle.py 覆盖。
+    return R.plan_entry(bb, ev, ma_lifecycle_enabled=False)
 
 
 def plan_of_bars(bars, ticker):
     ev, bb, meta = R.build_ev(bars, drop_live=False, ticker=ticker)
     assert ev is not None, "build_ev 失败：%s" % meta
-    return R.plan_entry(bb, ev)
+    return R.plan_entry(bb, ev, ma_lifecycle_enabled=False)
 
 
 class TestAlignFallback(unittest.TestCase):

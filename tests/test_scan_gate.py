@@ -158,6 +158,63 @@ def test_annotate_gate_db_source_never_passes(monkeypatch):
     # 名次/阶段仍要留给人看
     assert out[0]["wyckoff"]["stage"] == "accumulation"
     assert "本地库" in out[0]["gate"]["unk"][-1]
+    # 均线闸在不可信源上不参与判定（不产生 unk 噪音、也不否决）
+    assert out[0]["gate"]["life_gate"] is None
+    assert not any("均线生命周期" in x for x in out[0]["gate"]["unk"])
+
+
+# ── ③-b 均线生命周期作为第三条必要条件（2026-12-01）──────────────────
+LIFE_UP = {"ok": True, "allow_long": True, "stage": "uptrend",
+           "day": {"stage_cn": "上升趋势"}, "week": {"stage_cn": "上升趋势"}}
+LIFE_FLAT = {"ok": True, "allow_long": False, "stage": "transition",
+             "day": {"stage_cn": "底部盘整"}, "week": {"stage_cn": "底部盘整"}}
+LIFE_UNK = {"ok": False, "allow_long": False, "stage": None, "day": {}, "week": {}}
+
+
+def test_annotate_gate_lifecycle_blocks_when_not_stage2(monkeypatch):
+    """威科夫「上涨」+ RS 前列，但均线非阶段2 ⇒ 仍 deny（冲突以新规则为主）。"""
+    rows = [{"code": "603799", "name": "华友钴业"}]
+    monkeypatch.setattr(SR, "assess_many", lambda codes, asof=None: {"603799": dict(RS_PASS)})
+    monkeypatch.setattr(SS, "_wy_one", lambda code, name=None: {
+        "stage": "markup", "stage_cn": "上涨", "src": "tx", "life": dict(LIFE_FLAT)})
+    out = SS.annotate_gate(rows, asof="2026-12-01", verbose=False)
+    assert out[0]["gate"]["verdict"] == "deny"
+    assert out[0]["gate"]["life_gate"] is False
+    assert any("均线生命周期" in x for x in out[0]["gate"]["fails"])
+    assert "非上升趋势" in EG.summary_line(out[0]["gate"])
+
+
+def test_annotate_gate_lifecycle_pass_needs_all_three(monkeypatch):
+    """RS 前列 + 威科夫上涨 + 均线双确认阶段2 ⇒ 才 pass。"""
+    rows = [{"code": "603799", "name": "华友钴业"}]
+    monkeypatch.setattr(SR, "assess_many", lambda codes, asof=None: {"603799": dict(RS_PASS)})
+    monkeypatch.setattr(SS, "_wy_one", lambda code, name=None: {
+        "stage": "markup", "stage_cn": "上涨", "src": "tx", "life": dict(LIFE_UP)})
+    out = SS.annotate_gate(rows, asof="2026-12-01", verbose=False)
+    assert out[0]["gate"]["verdict"] == "pass"
+    assert out[0]["gate"]["life_gate"] is True
+
+
+def test_annotate_gate_lifecycle_unknown_does_not_veto(monkeypatch):
+    """均线样本不足 ⇒ unknown 不误杀（新股/短样本）。"""
+    rows = [{"code": "301219", "name": "腾远钴业"}]
+    monkeypatch.setattr(SR, "assess_many", lambda codes, asof=None: {"301219": dict(RS_PASS)})
+    monkeypatch.setattr(SS, "_wy_one", lambda code, name=None: {
+        "stage": "markup", "stage_cn": "上涨", "src": "tx", "life": dict(LIFE_UNK)})
+    out = SS.annotate_gate(rows, asof="2026-12-01", verbose=False)
+    assert out[0]["gate"]["verdict"] == "unknown", "样本不足不得否决、也不得放行"
+    assert "均线" in EG.summary_line(out[0]["gate"])
+
+
+def test_annotate_gate_without_life_field_keeps_old_behavior(monkeypatch):
+    """`_wy_one` 未提供 life（旧实现/旧 jsonl）⇒ 第三条不参与，结论与旧版一致。"""
+    rows = [{"code": "603799", "name": "华友钴业"}]
+    monkeypatch.setattr(SR, "assess_many", lambda codes, asof=None: {"603799": dict(RS_PASS)})
+    monkeypatch.setattr(SS, "_wy_one", lambda code, name=None: {
+        "stage": "markup", "stage_cn": "上涨", "src": "tx"})
+    out = SS.annotate_gate(rows, asof="2026-12-01", verbose=False)
+    assert out[0]["gate"]["verdict"] == "pass", "缺 life 时向后兼容"
+    assert out[0]["gate"]["life_gate"] is None
 
 
 def test_annotate_gate_db_source_still_denies_distribution(monkeypatch):

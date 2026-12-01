@@ -64,7 +64,9 @@ def _upto(all_bars, day):
 def plan_of(bars, ticker):
     ev, bb, meta = build_ev(bars, ticker=ticker)
     assert ev is not None, meta
-    return plan_entry(bb, ev)
+    # 本文件测「追高锚点迁移」的战法识别，与被测对象无关的闸一律隔离：
+    # 均线生命周期闸（gates/ma_lifecycle.py）单独由 tests/gates/test_ma_lifecycle.py 覆盖。
+    return plan_entry(bb, ev, ma_lifecycle_enabled=False)
 
 
 # ───────────── ① ILMN：09-15 突破完成 → 锚 = 08-27 高点 231.81 ─────────────

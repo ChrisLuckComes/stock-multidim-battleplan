@@ -10,11 +10,12 @@
     python screener/scr_sweep.py --no-gate            # 只做筹码体检（旧口径，仅排障用）
     python screener/scr_sweep.py --workers 8          # 并行
 
-★ 口径（老罗 2026-11-25 定：**筹码不作为闸门**）：
-  闸门 = `gates/entry_gate.py` 的两条**必要条件**
+★ 口径（老罗 2026-11-25 定「筹码不作为闸门」；2026-12-01 追加第三条）：
+  闸门 = `gates/entry_gate.py` 的**必要条件**
     ① 板块内 RS 不在后排（`gates/sector_rs.py`，deny 线分位 0.40）
     ② 威科夫不是派发（`gates/wyckoff_stage.py`）
-  两条都验证通过 = `pass`；任一否决 = `deny`；其余 = `unknown`（不否决也不放行）。
+    ③ 均线生命周期 日线+周线双确认阶段2（`gates/ma_lifecycle.py`，复用②的同一份日线）
+  都验证通过 = `pass`；任一否决 = `deny`；其余 = `unknown`（不否决也不放行）。
   筹码（`scr.state`）只作**参考列**：实测吸筹 −0.08%（噪音）/锁仓 +0.82%（近无效）/
   拉升 −1.72%（反向）/派发 −6.66%（唯一有效，而派发已被威科夫吸收）⇒ 不参与判定。
 
@@ -101,8 +102,24 @@ gate_verdict = GV.verdict_of
 is_legacy = GV.is_legacy
 
 
+def _life_of(bars, code):
+    """均线生命周期（复用威科夫已取的同一份日线，零额外取数）。
+
+    bars 不足 220 根 ⇒ classify 自己回 ok=False ⇒ 闸 unknown 放行（不误杀新股）。
+    """
+    from gates.ma_lifecycle import classify
+    try:
+        return classify(bars, sym=code)
+    except Exception as e:                      # noqa: BLE001
+        return {"ok": False, "allow_long": False, "stage": None,
+                "verdict": "均线生命周期计算失败：%s" % e, "day": {}, "week": {}}
+
+
 def _wy_one(code, name):
-    """单票威科夫（与 battle_analyze 同源：腾讯前复权 640 根；失败回落本地库）。"""
+    """单票威科夫（与 battle_analyze 同源：腾讯前复权 640 根；失败回落本地库）。
+
+    ⚑ 同时返回 `life`（均线生命周期四阶段），用同一份 bars 算，不重复取数。
+    """
     from gates.wyckoff_stage import bars_from_db, fetch_bars, stage_of
     bars, src = [], "none"
     try:
@@ -118,12 +135,15 @@ def _wy_one(code, name):
             bars, src = [], "none"
     if not bars:
         return {"stage": "unknown", "stage_cn": "未知", "src": src,
-                "why": "日线取数失败（腾讯与本地库都不可用）", "close": None}
+                "why": "日线取数失败（腾讯与本地库都不可用）", "close": None,
+                "life": {"ok": False, "allow_long": False, "stage": None,
+                         "verdict": "日线取数失败", "day": {}, "week": {}}}
+    life = _life_of(bars, code)
     try:
         r = stage_of(bars, code=code, name=name)
     except Exception as e:                      # noqa: BLE001
         return {"stage": "unknown", "stage_cn": "未知", "src": src,
-                "why": "威科夫计算失败：%s" % e, "close": None}
+                "why": "威科夫计算失败：%s" % e, "close": None, "life": life}
     why = r.get("why")
     if isinstance(why, list):
         why = "；".join(str(x) for x in why[:2])
@@ -133,6 +153,7 @@ def _wy_one(code, name):
         "src": src, "why": why, "close": m.get("close"),
         "vs_ma20": (m.get("vs_ma") or {}).get("20"),
         "drawdown_from_high60": m.get("drawdown_from_high60"),
+        "life": life,
     }
 
 
@@ -175,12 +196,20 @@ def annotate_gate(rows, asof=None, workers=8, verbose=True):
         #   前复权，两套源实测会判不同阶段（宝丽迪 300905：本地「吸筹」/ 腾讯「过渡」）⇒
         #   用本地库结论放行 = 假 pass。这里把阶段降成 unknown（名次仍留着给人看）。
         wy_g = wy
-        if wy.get("src") == "db" and wy.get("stage") not in (None, "unknown", "distribution"):
-            wy_g = dict(wy)
-            wy_g["stage"] = "unknown"
-            wy_g["stage_cn"] = "%s（本地库·不放行）" % (wy.get("stage_cn") or "未知")
-            wy_g["why"] = "腾讯前复权取数失败，回落本地库 ⇒ 与单票报告可能不同源，不作放行依据"
-        r["gate"] = EG.judge(rs, wy_g)
+        life_arg = wy.get("life")
+        if wy.get("src") == "db":
+            if wy.get("stage") not in (None, "unknown", "distribution"):
+                wy_g = dict(wy)
+                wy_g["stage"] = "unknown"
+                wy_g["stage_cn"] = "%s（本地库·不放行）" % (wy.get("stage_cn") or "未知")
+                wy_g["why"] = "腾讯前复权取数失败，回落本地库 ⇒ 与单票报告可能不同源，不作放行依据"
+            # 均线同理：不可信源**完全不参与判定**（不放行也不否决，且不产生 unk 噪音）
+            life_arg = None
+            r["ma_lifecycle"] = {"ok": False, "allow_long": False, "stage": None,
+                                 "verdict": "本地库（非腾讯前复权）⇒ 不作放行依据，未参与判定"}
+        else:
+            r["ma_lifecycle"] = life_arg
+        r["gate"] = EG.judge(rs, wy_g, life_arg)
         r["sector_rs_brief"] = {
             "sector": rs.get("sector"), "rank": rs.get("rank"),
             "n_ranked": rs.get("n_ranked"), "pct": rs.get("pct"),

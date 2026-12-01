@@ -1784,21 +1784,37 @@ def build_scr_gate(a, n):
 
 
 def build_entry_gate(a, n):
-    """★ 开仓闸门（老罗 2026-11-25 定：筹码退出闸门，换成「板块 RS + 威科夫」）。
+    """★ 开仓闸门（老罗 2026-12-01 定：威科夫 + 均线生命周期）。
 
-    两个**必要条件**都过才放行：
+    三条**必要条件**都过才放行：
       ① 板块内 RS 不属后排 —— `gates/sector_rs.py`，deny 线 = 分位 0.40
          （实测：板块内后 40% 组超额 −0.58%/−0.68%，前 60% 非负）
       ② 威科夫不是派发 —— distribution 单维 −15.30%/胜率 0%（所有背景全负）
+      ③ 均线生命周期 日线+周线双确认阶段2 —— `gates/ma_lifecycle.py`
+         （1/3/4 阶段不做多；样本不足 ⇒ unknown 不否决）
     筹码只作附注，**不参与判定**（吸筹 −0.08%、锁仓 +0.82%、拉升 −1.72% 皆噪音或反向）。
 
     `unknown` 一律「不否决、也不放行」：明写未验证，不假装通过。
+    ⚑ 判据与 `gates/entry_gate.judge()` 严格一致，扫描层与本报告不出两套口径。
     """
     from gates.us_wyckoff import from_analysis as _us_wy_gate
     _wg = _us_wy_gate(a)
     if _wg is not None:
-        return "<b>美股威科夫必要条件 [%s]</b>：%s" % (
+        _out = "<b>美股威科夫必要条件 [%s]</b>：%s" % (
             esc(_wg["verdict"]), esc(_wg["reason_cn"]))
+        # ③ 均线生命周期（美股同样走 plan_entry ⇒ plan.ma_lifecycle 可用）
+        _lf = (a.get("plan") or {}).get("ma_lifecycle")
+        if isinstance(_lf, dict) and _lf.get("enabled") is not False:
+            _dcn = esc(str((_lf.get("day") or {}).get("stage_cn") or "样本不足"))
+            _wcn = esc(str((_lf.get("week") or {}).get("stage_cn") or "样本不足"))
+            if _lf.get("allow_long") is True:
+                _out += ("<br>均线生命周期：日线+周线双确认阶段2（上升趋势）⇒ 方向放行")
+            elif _lf.get("ok"):
+                _out += ("<br><span class='g-no'>✘ 均线生命周期非阶段2</span>："
+                         "日线 %s / 周线 %s ⇒ 不做多" % (_dcn, _wcn))
+            else:
+                _out += "<br>均线生命周期未验证（日线 %s / 周线 %s）" % (_dcn, _wcn)
+        return _out
     rs = a.get("sector_rs") if isinstance(a.get("sector_rs"), dict) else {}
     wy = a.get("wyckoff") if isinstance(a.get("wyckoff"), dict) else {}
     rs_v = str(rs.get("verdict") or "unknown")
@@ -1829,6 +1845,25 @@ def build_entry_gate(a, n):
     else:
         unk.append("威科夫 %s（无方向）" % esc(wy_cn))
 
+    # ③ 均线生命周期（老罗 2026-12-01：日线50/150/200 + 周线10/30/40 双确认）
+    #    与 gates/entry_gate.judge 同一判据，扫描层与本报告不会出现两套口径。
+    _life = (a.get("plan") or {}).get("ma_lifecycle")
+    if not isinstance(_life, dict) or _life.get("enabled") is False:
+        _life = None
+    life_ok = None
+    if _life is not None:
+        _dcn = esc(str(((_life.get("day") or {}).get("stage_cn")) or "样本不足"))
+        _wcn = esc(str(((_life.get("week") or {}).get("stage_cn")) or "样本不足"))
+        if _life.get("allow_long") is True:
+            life_ok = True
+            oks.append("均线生命周期 日线+周线双确认阶段2（上升趋势）")
+        elif _life.get("ok"):
+            life_ok = False
+            fails.append("**均线生命周期非阶段2**（日线 %s / 周线 %s）⇒ 1/3/4 阶段不做多"
+                         % (_dcn, _wcn))
+        else:
+            unk.append("均线生命周期未验证（日线 %s / 周线 %s）" % (_dcn, _wcn))
+
     # ⚑ 老罗 2026-11-25：筹码已退出闸门，首屏不再留任何筹码入口
     #   （筹码只出现在「威科夫 × 筹码」融合章节里）。
     chip_note = ""
@@ -1847,7 +1882,10 @@ def build_entry_gate(a, n):
     if tail or tail2:
         line += "<br>" + " ｜ ".join(x for x in (tail, tail2) if x)
     if not rs and not wy:
-        line += "<br>两路数据都没算出来 ⇒ 本闸门未生效（重跑 battle_analyze.py 即自动带上）"
+        line += ("<br>两路数据都没算出来 ⇒ 本闸门未生效"
+                 "（重跑 battle_analyze.py 即自动带上）")
+    if _life is None:
+        line += "<br>均线生命周期未接入本报告（旧 analysis.json）⇒ 第三条判据未参与"
     return line + chip_note
 
 

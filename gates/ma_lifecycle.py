@@ -226,13 +226,17 @@ def _fetch_long_bars(sym):
         return []
 
 
-def apply_lifecycle_gate(result, bars, sym=None, enabled=True):
+def apply_lifecycle_gate(result, bars, sym=None, enabled=True, fetch=False):
     """挂到 plan_entry 出口的方向主闸：冲突时覆盖现役战法结论。
 
     只做：① 挂 result["ma_lifecycle"]；② 双确认未过（含阶段1/3/4）时
     把 recommend 压 False、mode→wait；③ 阶段4 额外标 short_allowed。
     unknown（样本不足/取数异常）⇒ 不否决。闸放行 ≠ 买入授权。
-    ⚑ 取数：传入 bars 不足 220 根时独立取 330 根（主链只给 60~140 根）。
+
+    ⚑ `fetch`（默认 **False**）：传入 bars 不足 220 根时是否独立取 330 根。
+    - False（默认，纯函数）：不足 ⇒ unknown 放行，**绝不联网**。`plan_entry` 走这条，
+      因为 `battle_analyze.analyze(n=330)` 已给够 330 根；测试里的合成 bars 也就不会误打网络。
+    - True：仅盘中链 CLI 用（它的 daily_bars 只有 60~80 根）。
     """
     if not isinstance(result, dict):
         return result
@@ -241,7 +245,7 @@ def apply_lifecycle_gate(result, bars, sym=None, enabled=True):
         return result
     try:
         use_bars = bars
-        if not use_bars or len(use_bars) < 220:
+        if fetch and (not use_bars or len(use_bars) < 220):
             long_bars = _fetch_long_bars(sym)
             if len(long_bars) > len(use_bars or []):
                 use_bars = long_bars
@@ -271,18 +275,21 @@ def apply_lifecycle_gate(result, bars, sym=None, enabled=True):
     return result
 
 
-def apply_lifecycle_to_session(out, sym, daily_bars=None):
+def apply_lifecycle_to_session(out, sym, daily_bars=None, fetch=True):
     """盘中链（session_decide / us_session_decide）出口适配闸。
 
     两链 decide() 输出 action ∈ {"能买","不买"}（无 recommend/mode），故单独适配：
     双确认未过且原判「能买」⇒ 压成「不买」，冲突以新规则为主；
     unknown ⇒ 原样放行；阶段4 标 short_allowed。核心 decide() 不动，回归测试不受影响。
+
+    ⚑ `fetch` 默认 **True**：盘中链 daily_bars 通常只有 60~80 根，不足 220，
+    必须独立取 330 根才判得动（这是唯一允许自动联网的入口）。
     """
     if not isinstance(out, dict):
         return out
     try:
         use = daily_bars or []
-        if len(use) < 220:
+        if fetch and len(use) < 220:
             long_bars = _fetch_long_bars(sym)
             if len(long_bars) > len(use):
                 use = long_bars
