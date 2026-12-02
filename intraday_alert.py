@@ -240,27 +240,30 @@ def apply_gate(lst, gmap):
     return lst
 
 
-def print_gate(top=12):
+def     print_gate(top=12):
     rows, _ = gate_map()
     if not rows:
         return []
     weak = sector_selfcalc.idx_is_weak()
-    print("【高位闸门】宽松版（距低点≥%.0f%% / 乖离≥%.0f%% 降级；≥%.0f%% / ≥%.0f%% / 距D0≥%.0f%% 禁开）"
-          "  弱市=%s" % (sector_selfcalc.HIGH_L1_DIST_LOW,
-                        sector_selfcalc.HIGH_L1_MA20_DEV,
-                        sector_selfcalc.HIGH_L2_DIST_LOW,
-                        sector_selfcalc.HIGH_L2_MA20_DEV,
-                        sector_selfcalc.HIGH_L2_DIST_D0,
-                        "是" if weak else "否"))
+    ban_ref = rows[0].get("ban_ref", "prev") if rows else "prev"
+    print("【高位闸门】宽松版（盘中距低≥%.0f%% / 乖离≥%.0f%% 禁追高；"
+          "收盘距低≥%.0f%% / 乖离≥%.0f%% / 距D0≥%.0f%% 禁开）"
+          "  弱市=%s  禁开锚点=%s" % (sector_selfcalc.HIGH_L1_DIST_LOW,
+                                 sector_selfcalc.HIGH_L1_MA20_DEV,
+                                 sector_selfcalc.HIGH_L2_DIST_LOW,
+                                 sector_selfcalc.HIGH_L2_MA20_DEV,
+                                 sector_selfcalc.HIGH_L2_DIST_D0,
+                                 "是" if weak else "否",
+                                 "昨收" if ban_ref == "prev" else "当日收盘"))
     _print_pulse()
-    print("  %-20s %-8s %-4s %7s %7s %7s %5s  %s" % (
-        "板块", "闸门", "开仓", "等权涨", "距低点", "乖离", "D0次", "触发原因"))
-    print("  " + "-" * 104)
+    print("  %-20s %-8s %-4s %7s %9s %9s %5s  %s" % (
+        "板块", "闸门", "开仓", "等权涨", "盘中乖离", "禁开乖离", "D0次", "触发原因"))
+    print("  " + "-" * 112)
     for r in rows[:top]:
-        print("  %-20s %-8s %-4s %+7.2f%% %+6.1f%% %+6.1f%% %5d  %s" % (
+        print("  %-20s %-8s %-4s %+7.2f%% %+8.1f%% %+8.1f%% %5d  %s" % (
             r["name"][:18], r["state_cn"], "禁" if r["block_open"] else "可",
-            r["chg"], r["dist_low"], r["ma20_dev"], r["d0_count"],
-            "；".join(r["reasons"]) or "-"))
+            r["chg"], r["ma20_dev"], r.get("ban_ma20_dev", r["ma20_dev"]),
+            r["d0_count"], "；".join(r["reasons"]) or "-"))
     return rows
 
 

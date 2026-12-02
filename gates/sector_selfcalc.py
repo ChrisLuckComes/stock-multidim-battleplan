@@ -328,26 +328,52 @@ def idx_is_weak(n=40):
     return cl[-1] < sum(cl[-10:]) / 10.0
 
 
-def high_gate(quotes=None, hist=None, idx_chg=None, weak=None, verbose=False):
+def _ban_ref_anchor():
+    """禁开口径分子：盘中用昨收，收盘后用当日收盘。
+
+    ★ 2026-12-02 老罗拍板修复「禁开逻辑导致总错过强势板块」：
+    旧版用盘中现价算乖离/距低，强势板块启动日盘中一冲高就触发 L2，
+    再经 HIGH_LINK_MIN=1 联动把整个大类禁开（当日 12-02 华为昇腾盘中乖离
+    23% ⇒ L2，PCB/算力芯片全大类被连坐；而 12-01 收盘锚点只有 L1/L0）。
+    禁开是「收盘级」决策，不能拿未收盘的瞬时价做；盘中只降 L1 限价禁追高。
+    - 默认 'auto'：本机时钟 09:15~15:05 视为盘中 ⇒ 'prev'（最近已确认收盘），
+      其余 ⇒ 'cur'（当日收盘已定，不留隔日滞后）。
+    - 回测/历史日期可显式传 'prev' / 'cur' 覆盖时钟。
+    """
+    t = datetime.datetime.now()
+    mins = t.hour * 60 + t.minute
+    return "prev" if 9 * 60 + 15 <= mins < 15 * 60 + 5 else "cur"
+
+
+def high_gate(quotes=None, hist=None, idx_chg=None, weak=None, verbose=False,
+              ban_ref="auto"):
     """高位闸门：返回每个板块的 L0/L1/L2/L3 + 触发原因。
 
     全部即时可算（当前价 vs 锚点），盘中任意时刻能跑，不用等收盘。
-    联动条款：同一大类内 ≥2 个子板块触发 L1 → 全大类降级；
-              任一子板块触发 L2 → 全大类禁开（四个子板块同涨同跌，
-              电机见顶其他也扛不住）。
+    联动条款：同一大类内任一子板块触发 L1 → 全大类降级；
+              任一子板块触发 L2 → 全大类禁开（子板块同涨同跌，见顶连坐）。
+
+    ★ 双口径（2026-12-02）：
+    - L1 禁追高 = 盘中现价口径（实时，配 VWAP+3% 买价上限）；
+    - L2/L3 禁开 = `ban_ref` 口径，盘中取昨收、收盘取当日收盘。
+      联动的 n2 只数「收盘口径已达 L2」的子板块，盘中冲高不再连坐整大类。
     """
     h = hist or load_high_hist()
     secs = h.get("sectors") or {}
     all_codes = [c for s in secs.values() for c in s["members"]]
     q = quotes if quotes is not None else fetch_quotes(all_codes)
+    if ban_ref == "auto":
+        ban_ref = _ban_ref_anchor()
 
     rows = []
     for name, s in secs.items():
         dl, dv, dd, chgs = [], [], [], []
+        cl, cv, cd = [], [], []          # ban_ref 口径（禁开用，盘中=昨收）
         for c, m in (s.get("members") or {}).items():
             if c not in q:
                 continue
             cur = q[c]["cur"]
+            ref = q[c].get("prev", cur) if ban_ref == "prev" else cur
             chgs.append(q[c]["chg"])
             low = min(m["low60"], cur)
             if low > 0:
@@ -357,28 +383,40 @@ def high_gate(quotes=None, hist=None, idx_chg=None, weak=None, verbose=False):
                 dv.append((cur / ma20 - 1) * 100)
             if m.get("d0c"):
                 dd.append((cur / m["d0c"] - 1) * 100)
+            # 禁开口径：分子换成已确认收盘价，锚点 low60/ma19/d0c 不变
+            low_r = min(m["low60"], ref)
+            if low_r > 0:
+                cl.append((ref / low_r - 1) * 100)
+            ma20_r = (m["ma19"] + ref) / 20.0
+            if ma20_r > 0:
+                cv.append((ref / ma20_r - 1) * 100)
+            if m.get("d0c"):
+                cd.append((ref / m["d0c"] - 1) * 100)
         if not dl:
             continue
         avg = sum(chgs) / len(chgs)
         breadth = sum(1 for x in chgs if x > 0) / len(chgs)
         d_low, d_dev, d_d0 = _median(dl), _median(dv), _median(dd) if dd else 0.0
+        c_low, c_dev, c_d0 = _median(cl), _median(cv), _median(cd) if cd else 0.0
 
         reasons, level = [], 0
+        # ── L1 禁追高：盘中现价口径（只压买价上限，不禁开）──
         if d_low >= HIGH_L1_DIST_LOW:
             level = max(level, 1)
-            reasons.append("距60日低点中位 %.1f%%" % d_low)
+            reasons.append("盘中距60日低点中位 %.1f%%" % d_low)
         if d_dev >= HIGH_L1_MA20_DEV:
             level = max(level, 1)
-            reasons.append("MA20乖离 %.1f%%" % d_dev)
-        if d_low >= HIGH_L2_DIST_LOW:
+            reasons.append("盘中MA20乖离 %.1f%%" % d_dev)
+        # ── L2/L3 禁开：ban_ref 口径（盘中=昨收，已确认收盘）──
+        if c_low >= HIGH_L2_DIST_LOW:
             level = max(level, 2)
-            reasons.append("距低点 %.1f%% ≥%.0f%%" % (d_low, HIGH_L2_DIST_LOW))
-        if d_dev >= HIGH_L2_MA20_DEV:
+            reasons.append("距低点 %.1f%% ≥%.0f%%" % (c_low, HIGH_L2_DIST_LOW))
+        if c_dev >= HIGH_L2_MA20_DEV:
             level = max(level, 2)
-            reasons.append("乖离 %.1f%% ≥%.0f%%" % (d_dev, HIGH_L2_MA20_DEV))
-        if d_d0 >= HIGH_L2_DIST_D0:
+            reasons.append("乖离 %.1f%% ≥%.0f%%" % (c_dev, HIGH_L2_MA20_DEV))
+        if c_d0 >= HIGH_L2_DIST_D0:
             level = max(level, 2)
-            reasons.append("距D0 %.1f%% ≥%.0f%%" % (d_d0, HIGH_L2_DIST_D0))
+            reasons.append("距D0 %.1f%% ≥%.0f%%" % (c_d0, HIGH_L2_DIST_D0))
         n_d0 = int(s.get("d0_count") or 0)
         if n_d0 >= HIGH_L3_D0_COUNT and avg < 0 and breadth < 0.50:
             level = 3
@@ -395,6 +433,10 @@ def high_gate(quotes=None, hist=None, idx_chg=None, weak=None, verbose=False):
             "dist_low": round(d_low, 1),
             "ma20_dev": round(d_dev, 1),
             "dist_d0": round(d_d0, 1),
+            "ban_dist_low": round(c_low, 1),
+            "ban_ma20_dev": round(c_dev, 1),
+            "ban_dist_d0": round(c_d0, 1),
+            "ban_ref": ban_ref,
             "d0_date": s.get("d0_date"),
             "d0_count": n_d0,
             "reasons": reasons,

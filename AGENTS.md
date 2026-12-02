@@ -457,7 +457,7 @@ P95 就被撑高，**明显在吸筹的票也会算出 SCR90 20%+ 被判「发�
 | `screener/filters.py` | 高位闸（偏离主力成本 ≥35%）+ 赔率闸（R≥1.5） | `gen_pass_list` / `q3_filter` / `battle_analyze` / `session_decide` / `surge_pick` |
 | `screener/report_calendar.py` | **定期报告披露窗口**（按**交易日**：法定截止日前 3 个交易日起）＋ 披露早晚分层 | `gen_pass_list`（窗口内自动启用报告闸） |
 | `screener/earnings.py` | 业绩取数（**正式报告优先于预告**） | `surge_pick` |
-| `gates/sector_selfcalc.py` | **板块 D0 窗口 + 高位闸门**（L0/L1/L2/L3，弱市加成、大类联动） | `screener/sector_dual` / `intraday_alert` |
+| `gates/sector_selfcalc.py` | **板块 D0 窗口 + 高位闸门**（L0/L1/L2/L3，弱市加成、大类联动）。⚠ 2026-12-02：L1 禁追高用盘中价；**L2/L3 禁开用已确认收盘价**（`ban_ref`，盘中=昨收/收盘后=当日收盘），联动 n2 只数收盘口径 L2，盘中冲高不再连坐整大类；回归 `tests/gates/test_sector_high_gate.py` | `screener/sector_dual` / `intraday_alert` |
 | `screener/sector_dual.py` | **板块收敛层**：双通过∩飙股 → 按板块过滤，未覆盖不进主表 | 午盘 / 尾盘交付主表 |
 
 ⚑ `report_calendar` 与 `q3_filter` 的区别：前者**常年成立**（每到窗口自动生效、窗口外自动不生效）⇒ 通用闸门；
