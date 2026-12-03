@@ -605,6 +605,14 @@ def us_quote(sym, *, fetch=None, snap_dirs=None, use_cache=True, use_snap=True,
         cache_save("US", key, bars, q.get("source") or "fetch_us", now=now,
                    memo=False)
     q["src"] = "net"
+    # ★ 拆股前复权提示（2026-12-04）：fetch_us 各源返回未复权原始价，已在出源前
+    # 统一做前复权；这里必须把「做了哪几次、比例多少」写进 notes，否则用户看到
+    # MA50 从 381 变成 162 会以为数据坏了。启发式检测有误判可能，故明示「启发式」。
+    _sp = q.get("splits") or []
+    if _sp:
+        notes.append("已做拆股前复权：" + "、".join(
+            f"{s.get('date')} {s.get('ratio')}:1" for s in _sp)
+            + "（启发式检测；源数据为未复权原始价，复权前跨拆股均线会失真数倍）")
     q["notes"] = notes
     return q, notes
 

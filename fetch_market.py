@@ -573,15 +573,104 @@ def fetch_us_sina(symbol):
     }
 
 
+# ─────────────── 美股拆股前复权（2026-12-04 老罗要求） ───────────────
+# 为什么必须做：四个源（nasdaq/yahoo/stooq/sina）返回的都是**未复权原始价**，
+# 一旦标的拆股，跨拆股日的均线全部错得离谱。实测 SOXX（2024-03-07、2026-11-05 各 3:1）：
+#   MA50 显示 381.50（真值 162.66，错 2.3 倍）、20 日涨跌显示 −69.64%（真值 −8.93%）、
+#   距 250 日高显示 −78.48%（真值 −35.44%）⇒ 「涨回趋势」这种判断会被数据直接骗反。
+#
+# 检测口径（启发式，无拆股事件接口可用 —— Yahoo events 在本机 502 走不通）：
+#   拆股在日线上表现为「开盘即按比例下调、当日真实波幅正常」，判据四条同时成立：
+#     ① 前收/开盘 ≈ 整数 R（R ∈ {2..25} 且 |偏离| ≤ 10%）
+#     ② 当日 收/开 在 ±20% 内（真实波幅正常，排除「暴跌+反弹」形态）
+#     ③ R 属常见拆股比例白名单（2,3,4,5,6,7,8,10,15,20）
+#     ④ 拆股后 20 个交易日收盘中位数 ≤ (前收/R)×1.7（拆股后不可能快速回到拆股前价位）
+#   ⚠ 已知局限：真实单日暴跌 −50%/−67% 后继续阴跌的形态，与拆股在价格序列上不可区分，
+#     会被误判并做前复权。这类误判对均线的影响（把历史价整体缩小 R 倍）远小于「完全不
+#     复权」造成的跨拆股断层，故接受；但 notes 会明示「启发式」。
+_SPLIT_WHITELIST = (2, 3, 4, 5, 6, 7, 8, 10, 15, 20)
+
+
+def detect_us_splits(bars, lookahead=20):
+    """检测 bars 里的拆股点 → [(date, ratio_integer), ...]（旧→新）。"""
+    if not bars or len(bars) < 3:
+        return []
+    out = []
+    n = len(bars)
+    for i in range(1, n):
+        prev_c = bars[i - 1].get("c")
+        o = bars[i].get("o")
+        if not prev_c or not o or prev_c <= 0 or o <= 0:
+            continue
+        ratio_f = prev_c / o
+        if not (1.8 <= ratio_f <= 26.0):
+            continue
+        r = int(round(ratio_f))
+        if r not in _SPLIT_WHITELIST:
+            continue
+        if abs(ratio_f / r - 1.0) > 0.10:
+            continue
+        c = bars[i].get("c")
+        if not c or abs(c / o - 1.0) > 0.20:
+            continue
+        fwd = [x.get("c") for x in bars[i:i + lookahead] if x.get("c")]
+        if fwd and max(fwd) > (prev_c / r) * 1.6:
+            # 拆股后价格应稳定在新量级附近；若 20 日内就冲回旧量级的 60% 以上，
+            # 那不是拆股，是「砸盘后 V 型反弹」（两者在价格序列上唯一可分的特征）。
+            continue
+        out.append((bars[i].get("d"), r))
+    return out
+
+
+def adjust_us_splits(bars, splits=None):
+    """前复权：把拆股日**之前**的 OHLC ÷ 累计 R、成交量 × 累计 R（最新价不变）。
+
+    返回 (adjusted_bars, splits)。splits 为空时原样返回（不拷贝）。
+    """
+    if splits is None:
+        splits = detect_us_splits(bars)
+    if not splits:
+        return bars, []
+    out = [dict(b) for b in bars]
+    for date, r in splits:
+        for b in out:
+            if date and b.get("d") and b["d"] < date:
+                for k in ("o", "h", "l", "c"):
+                    if b.get(k):
+                        b[k] = b[k] / r
+                if b.get("v"):
+                    b["v"] = b["v"] * r
+    return out, splits
+
+
+def _apply_us_split_adjust(q):
+    """把 fetch_us 各源的原始日线统一做前复权，并写回 splits 标记。"""
+    if not isinstance(q, dict):
+        return q
+    bars = q.get("bars") or []
+    adj, splits = adjust_us_splits(bars)
+    if splits:
+        q["bars"] = adj
+        q["splits"] = [{"date": d, "ratio": r} for d, r in splits]
+        q["split_adjusted"] = True
+    else:
+        q["split_adjusted"] = False
+    return q
+
+
 def fetch_us(symbol):
-    """美股取数：Nasdaq → Yahoo → stooq → 新浪，逐源降级并汇总失败原因。"""
+    """美股取数：Nasdaq → Yahoo → stooq → 新浪，逐源降级并汇总失败原因。
+
+    每个源返回的日线都是**未复权**原始价，出源前统一做拆股前复权
+    （见 `_apply_us_split_adjust`），否则跨拆股日的均线/R 全部失真。
+    """
     errs = []
     for name, fn in (("nasdaq", fetch_us_nasdaq),
                      ("yahoo", fetch_us_yahoo),
                      ("stooq", fetch_us_stooq),
                      ("sina", fetch_us_sina)):
         try:
-            return fn(symbol)
+            return _apply_us_split_adjust(fn(symbol))
         except Exception as e:
             errs.append(f"{name}={type(e).__name__}:{str(e)[:70]}")
     raise RuntimeError(f"美股 {symbol} 各源均失败 → " + " | ".join(errs))

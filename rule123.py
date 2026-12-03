@@ -736,12 +736,29 @@ def refine_us_spot(sym, bars, spot, meta):
     return bars, spot, meta
 
 
+def _us_split_adjust(bars):
+    """美股拆股前复权（口径与 `fetch_market.adjust_us_splits` 完全一致）。
+
+    2026-12-04：本条链路（Nasdaq→东财→Yahoo）与 `fetch_market.fetch_us`
+    是**两条独立取数线**，两边都返回未复权原始价。只在 fetch_market 侧复权，
+    这里的 MA50/威科夫/R 仍会跨拆股断层（SOXX 实测 MA50 差 2.3 倍）。
+    返回 (bars, splits)；任何异常退化为原样返回，绝不阻断取数。
+    """
+    try:
+        from fetch_market import adjust_us_splits
+        return adjust_us_splits(bars)
+    except Exception:
+        return bars, []
+
+
 def bars_from_us(sym):
     """美股取数：Nasdaq（带盘前/市场状态）→ 东财 http → Yahoo（含 stooq 兜底）。
     统一返回 (bars, spot, meta)。
 
     ★ 2026-10-22：返回前经 refine_us_spot —— 按美东墙钟取「当前时段」现价
       （夜盘/盘前/盘后/盘中互不混用），禁止 Closed 时段用昨收冒充现价。
+    ★ 2026-12-04：返回前做拆股前复权（见 `_us_split_adjust`），
+      否则跨拆股日的均线/R 全部失真。
     """
     errs = []
     for name, fn in (("nasdaq", bars_from_nasdaq),
@@ -756,10 +773,14 @@ def bars_from_us(sym):
             bars, spot = out
             meta = {"session": "", "as_of": None, "prev_close": None,
                     "source": name}
-            return refine_us_spot(sym, bars, spot, meta)
-        bars, spot, meta = out
-        meta = dict(meta or {})
-        meta.setdefault("source", name)
+        else:
+            bars, spot, meta = out
+            meta = dict(meta or {})
+            meta.setdefault("source", name)
+        bars, splits = _us_split_adjust(bars)
+        if splits:
+            meta["splits"] = [{"date": d, "ratio": r} for d, r in splits]
+            meta["split_adjusted"] = True
         return refine_us_spot(sym, bars, spot, meta)
     raise RuntimeError(f"美股 {sym} 全部数据源失败 → " + " | ".join(errs))
 
