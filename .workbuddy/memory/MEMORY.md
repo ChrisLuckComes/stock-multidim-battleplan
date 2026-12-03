@@ -1,0 +1,81 @@
+# MEMORY.md · stock-multidim-battleplan 索引（细则一律在 topics/）
+
+> 引擎 `rule123.py`｜威科夫 `gates/wyckoff_stage.py`（排雷：派发/下跌不参与）｜
+> 均线闸 `gates/ma_lifecycle.py`（日线50/150/200+周线10/30/40 双确认）｜
+> 开仓闸 `gates/entry_gate.py`＝板块RS+威科夫+均线 **三条必要条件**｜筹码闸已于 2026-11-25 删除
+> 本地池 `watch/watch_cn.json`｜资料库真源 database-id `eLKj7AvdWJyFmHYP6bCmku`
+> 解释器 `C:/Users/luoyu/.workbuddy/binaries/python/versions/3.13.12/python3.exe`（无 python.exe）
+> 环境已补：pytest 9.2.0 + tzdata（2026-12-01，直接 `python3.exe -m pytest tests/ -q`）
+
+## 主题索引（何时读 → 读哪个）
+
+| 文件 | 何时读 |
+|---|---|
+| `buy-modes` | 判买点 / 排 mode 链 |
+| `cycle-stage` | 问什么阶段/到顶了吗/是底吗 |
+| `ma-lifecycle` | 判趋势 / 能不能做多 / 新规则冲突 |
+| `exit-rules` | 每次持仓去留（§A0 斩断 / §A0-B 锁利） |
+| `sold-watch` | 卖出后要不要接回 |
+| `execution-discipline` | 下单前后（§B0 禁自己加戏） |
+| `early-session-gate` | 早盘开仓 / 讨论涨停 |
+| `entry-timing` | 定时点：收盘买 / 低开早买 |
+| `market-timing` | 判弱市 / 开盘三看 |
+| `logic-vs-market` | 有逻辑能否扛大盘 / 溢价多少算贵 |
+| `sector-launch` | 选方向 / 板块 D0 |
+| `high-gate` | 判涨太多 / 防追高 |
+| `selection` | 选股排序 / 股性 |
+| `session-relative-strength` | 同日多只候选选哪只 / 开盘抗跌性排序 |
+| `blacklist-hard-exclusion` | 立项 / 选股前必查 |
+| `wyckoff-stage` | 判阶段 / 排雷 |
+| `chip-large-cap` | 大盘股筹码口径 |
+| `broker-ignition` | 券商 / 点火 / 有没有抬轿人 |
+| `bank-crowding` | 银行 / 护盘 / 出清 / 拐点 |
+| `semiconductor-structure` | 芯片行业 / 卡脖子 / 产能 |
+| `litho-stock-map` | 光刻机零件标的卡位 |
+| `foundry-bottleneck-2026` | AI设计平权 / 为什么卡制造 |
+| `chase-vs-pullback` | 普涨日 / D0次日追不追 |
+| `december-seasonality` | 12月传统 / 年底防守 |
+| `snowball-rumor` | 雪球 / 敲入 / 中证1000要爆吗 |
+| `data-sources` | 取数失败 / 量纲 / 竞价 / 历史新高（DS-1~15） |
+| `screening-caliber` | 筛选与口径争议（SCR-1~11） |
+| `engineering` | 推代码 / 环境故障（ENG-1~10） |
+| `engineering-broad-index` | 见怪值 / 强度档集体降级 |
+| `pool-and-reports` | 加池 / 跑报告 / 调定时任务 |
+| `cases` | 电池线 / 油运线 / 长白山案例 |
+
+细则另见 `references/`：`strategy-modes` `trade-lessons` `stock-selection` `market-timing` `sector-gate` `risk-exit` `report-generation`。
+每日流水见同目录 `YYYY-MM-DD.md`（append-only）。
+
+## 一屏铁律（只路由，细节进 topics）
+
+1. **T+1**：当日买当天卖不掉 ⇒ 禁谈今日止损/减仓，只写「明日开盘如何处置」。
+2. **下单默认市价/对手价**；挂单价必须同时写明何时撤、撤单条件。
+3. **止损宽度冲突 = 换锚理由，不是否决理由**：三选一（放弃/破例放宽/缩仓接受）交老罗拍板。
+4. **追高 = VWAP偏离>6% 或 MA20乖离≥12%（L1）**，不是「涨」；「收全天最高」是K线形态、禁等同追高。
+5. **「资金选出它20cm」≠「现在能买」**；止损可行性只缩仓不否决买点（§H-3-b）。
+6. **禁自拟第九种及以后**买法；仅第 8 种流星砸坑授权新增；`ma_bull_align` 末端补位。
+7. **市场判定只认 `ash_market.py`**，禁 `startswith`；`9`开头≠沪市（900沪B/920北交所）。
+8. **收盘扫描只用当日数据**：`ensure_today_bars` 必经，基准陈旧一律 fail-closed 不出信号。
+9. **情绪分只缩放仓位、不下开仓结论**；映射常数禁手改。
+10. **持仓/股池改动双写同步**：资料库（真源）+ `watch/watch_cn.json`。
+11. **git push 代理走 `HTTP_PROXY` 环境变量，端口每次会话变、禁写死**；git 三件套全 local（openssl / 删 URL 级 proxy / HTTP1.1）。
+12. **持仓/股池一律以资料库（`library_pos.py list --market cn`）为准**；`qty=0`⇒无持仓，成本/止损残留是脏数据。
+13. **「跑一下」= 完整流水线必交 HTML**（analyze→notes→report_render）；只跑 analyze 拿 JSON 不算完。
+14. **宽基 down ≠ 全月禁开仓**：禁「个股强+板块弱」，不禁「板块强+个股强」；弱市只认板块 D0（首日可入）。
+15. **进场不等于能一直买**：L1（乖离12%/距低35%）禁追、L2（20%/50%）禁开、L3 减；**板块级中位数，禁套个股**。
+16. **弱市先读 `references/market-timing.md`**；**FTD≠D0**，FTD 只缩放仓位不当开仓闸；脉搏与情绪分取 min 不相乘；`plan_entry` 必须传 sym。
+17. **早盘不开仓 = T+1 不对称的必然**；三客观闸不满≥2条等 14:30；早盘涨停不可执行（能买到的三档全负）。
+18. **自动计划 target = 日线结构阻力非涨停价**；今日未收盘 bar 必须排除。
+19. **亏损即斩断（最高优先，覆盖一切冲突）**：跌破成本=做错；浮亏+走坏⇒当下市价斩；禁摊薄/躺平/当日买回/开脱句式。
+20. **大盘股筹码只看行为方向，不套 SCR 集中度**（中芯天然「发散」是盘子属性非分歧）。
+21. **普涨日/连涨2日不追**，等缩量回踩；该结论只在弱势震荡月成立，代价 38% 踏空。
+22. **黑历史一律拉黑**：ST(含摘帽)/立案/处罚/造假/重整/留置，一律不豁免；当前 ST 不重复入册。
+23. **复盘【六】银行=观察层不下单**：sz399986、绝对量能分位（禁量比）；不得否决买点。
+24. **复盘【七】证券点火=观察层不下单**：sz399975、一根大阳≠点火、禁「银行跌+券商涨」硬条件。
+25. **卖出票进倒T回补池**（与 reclaim_watch 反向），三定时跑，只提醒不下单。
+26. **均线生命周期=方向主闸**：日线50/150/200+周线10/30/40 **双确认阶段2**才放行；1/3 观望、4 空仓；**不设持仓豁免**；已并成 `entry_gate` 第三条必要条件；取数只在 CLI 层（`fetch=False` 默认不联网）。
+
+## 记忆维护
+
+- 新事实先写进对应 `topics/*.md`，本文件**只加索引行**。
+- 单文件 ≤6KB（超了继续拆到 topics）。原文完整版备份在 `MEMORY.full.bak.md`。
