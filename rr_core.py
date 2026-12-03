@@ -41,6 +41,15 @@ METEOR_RR_GATE = MIN_RR
 MIN_RR_NOW = MIN_RR
 ZONE_CHASE_RR = MIN_RR
 
+# ★ 2026-12-03 老罗：强势龙头票「小仓试错」R 门槛分级。
+#   背景：CRWD/PANW/NET 正宗龙头，静态目标 + 静态止损下 R 必然 <1.5，
+#   但 5 股试错的绝对风险只有 $31（账户 0.62%）——用标准仓的 1.5 尺子量试错仓，
+#   等于把「有肉吃的强势票」系统性判死刑。
+#   ⚑ 豁免有硬前提（缺一不可，见 us_session_decide.strong_mode）：
+#     ① 强势票（trend_structure/rally 健康）② 绝对风险 ≤ 账户 1.5% ③ 硬止损在位
+#   不满足任何一条 ⇒ 仍用 MIN_RR=1.5。本常量**不覆盖** MIN_RR，只在豁免分支用。
+TRIAL_RR = 0.8           # 小仓试错的最低 R（不是 0，防「无脑追」；保留一点赔率底线）
+
 
 def long_rr(entry, target, stop):
     """做多 R = (目标 − 入场) / (入场 − 止损)。入场不在止损与目标之间 → None。"""

@@ -86,9 +86,11 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from gates.session_decide import (rally_state, trend_structure, trend_shape,
-                                  volume_burst, chase_risk, round_px)
+                                  volume_burst, chase_risk, round_px,
+                                  dynamic_structure)
 from gates.us_overnight import apply_night_quote
 from open_playbook import long_rr, RR_QUALIFIED, max_entry_for_rr
+from rr_core import TRIAL_RR, MIN_RR
 
 UA = {"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"}
 DEFAULT_ACCOUNT = 4694.80          # 美股账户总额（memory：单笔预算 1.5%=$70.42）
@@ -1397,12 +1399,22 @@ def decide_us(day, summary, entry, stop, target, cap=None, atr=None,
               daily_bars=None, channel_expired=False, reaches_deep=None,
               day_low_final=False, structure_plan=None,
               pulse=None, pulse_enabled=True, chase_auth=None,
-              atr_extension=None, quote_fresh=True, quote_note=""):
+              atr_extension=None, quote_fresh=True, quote_note="",
+              strong_mode=False):
     """美股核心判定。结构对齐 A股 decide()，去掉涨跌停/主力资金流/整手/昨收+2% 闸。
 
     挂单由 select_us_hang 分浅档 / 深档。现价高于选出的档，不追，盯那一档。
     分钟线是当前分时，不是收盘全日低点。structure_plan.recommend 为 False 时，
     突破/回踩走 apply_us_hang，不静默吞单。
+
+    ★ strong_mode（2026-12-03 老罗，强势龙头票三件套）—— **默认 False，行为逐字节不变**：
+      ① 动态止损：price 越过计划价 + 日内结构健康 ⇒ 止损上移到结构低点（收紧），
+         复用 A 股 dynamic_structure()，解决「强势票静态止损撑大分母 ⇒ R 坍缩」。
+      ② 海阔天空免 R 闸：创新高、上方无阻力、target=None 时不再因 rr=None 否决，
+         改移动止损管理（口径 probe_intraday.room_and_cap 早已有，此处才接上）。
+      ③ 小仓降门槛：绝对风险 ≤ 账户1.5% 且硬止损在位 ⇒ R 门槛 MIN_RR→TRIAL_RR。
+      三件硬件前提缺一不可：强势结构 + 小仓 + 硬止损；不满足仍然 1.5 硬闸。
+      这是老罗「CRWD/PANW/NET 追着买有肉吃，不是买垃圾股」的代码化。
 
     ★ 市场脉搏（2026-11-02，与 A股**同一模块同一套逻辑**）：
       美股此前**完全不接市场状态**（本文件原无 market_regime / regime 字样）。
@@ -1455,6 +1467,33 @@ def decide_us(day, summary, entry, stop, target, cap=None, atr=None,
     if price > plan_stop_orig and _min_risk > 0 and (price - stop) < _min_risk:
         stop = price - _min_risk
         min_stop_applied = True
+
+    # ★ 三件套①（strong_mode）：强势票越过计划价 + 日内结构健康 ⇒ 止损上移到结构低点。
+    #   复用 A 股全修③的 dynamic_structure()，它是**收紧**不是放宽，且与 chase 授权、
+    #   最小止损距天然兼容（都取更严者）。默认 strong_mode=False ⇒ 整段不执行。
+    #   struct/rally 必须提前到这里算（原在 buy_cap/rr 之后），供 dyn 与后续判据共用。
+    minutes = day["minutes"]
+    rally = rally_state(minutes)
+    struct = trend_structure(minutes)
+    dyn_applied = False
+    dyn_note = ""
+    if strong_mode and price > entry:
+        _dyn = dynamic_structure(day, price, entry, stop, target, atr, struct, rally)
+        if _dyn.get("applied"):
+            stop = float(_dyn["stop"])          # 收紧（new_stop > 原 stop 已在函数内保证）
+            # ★ 动态止损后必须再过一次 NOISE_ATR 噪声带：dynamic_structure 内部
+            #   用 MIN_STRUCT_RISK_ATR=0.25，与美股 NOISE_ATR=0.25 同值，本应相等；
+            #   但显式 --atr 口径差异可能让它更贴，这里兜底保证止损不进噪声带
+            #   （杜绝 R 虚高爆表，与 decide_us 上游最小止损距同一铁律）。
+            if _min_risk > 0 and (price - stop) < _min_risk:
+                stop = price - _min_risk
+            dyn_applied = True
+            dyn_note = _dyn.get("why") or ""
+    # 海阔天空识别（三件套②）：创新高、上方无阻力、目标缺失。
+    #   structure_plan 的 sea_sky 来自 rule123.targets()；auto_plan 无此字段 ⇒ False。
+    _sp_sea = structure_plan.get("sea_sky") if isinstance(structure_plan, dict) else False
+    sea_sky = bool(_sp_sea) and target is None
+
     buy_cap = resolve_cap_us(entry, stop, target, cap, pre, atr)
     if chase_hit:
         # ★ 深度 review 二次修 P0：改前 `max(buy_cap, limit)` 一次性掀翻
@@ -1477,12 +1516,17 @@ def decide_us(day, summary, entry, stop, target, cap=None, atr=None,
     rr = long_rr(price, target, stop) if target is not None else None
     rr_at_entry = long_rr(entry, target, stop) if target is not None else None
 
-    minutes = day["minutes"]
-    rally = rally_state(minutes)
-    struct = trend_structure(minutes)
+    # rally/struct 已在上方（dynamic_structure 之前）算好，此处不重复取数。
     shape = trend_shape(minutes)
     burst = volume_burst(minutes)
     chase = chase_risk(minutes)
+
+    # ★ 三件套②③ 诊断字段：提前到 out 初始化前算，前置闸拒绝时也能看到模式状态。
+    #   豁免硬前提：强势结构 + 硬止损在位（小仓由预算上限天然保证，见 R 闸段注释）。
+    _strong_struct = bool((struct or {}).get("ok")) or bool((rally or {}).get("ok"))
+    _hard_stop_ok = stop is not None and price > stop
+    _trial_eligible = bool(strong_mode and _strong_struct and _hard_stop_ok)
+    rr_min_eff = TRIAL_RR if _trial_eligible else MIN_RR
 
     out = {
         "code": day.get("code"), "name": day.get("name"), "date": day.get("date"),
@@ -1494,6 +1538,13 @@ def decide_us(day, summary, entry, stop, target, cap=None, atr=None,
         "chase_size_ratio": _size_ratio,
         "chase_expired": chase_expired,
         "min_stop_applied": min_stop_applied,
+        "strong_mode": bool(strong_mode),
+        "dyn_stop_applied": dyn_applied,
+        "dyn_stop_note": dyn_note,
+        "sea_sky": sea_sky,
+        "rr_min_effective": rr_min_eff,
+        "trial_eligible": _trial_eligible,
+        "strong_struct": _strong_struct,
         "chase_limit": (chase_auth or {}).get("limit") if isinstance(chase_auth, dict) else None,
         "chase_issued": (chase_auth or {}).get("issued") if isinstance(chase_auth, dict) else None,
         "cap_tightest": cap_tightest,
@@ -1564,9 +1615,17 @@ def decide_us(day, summary, entry, stop, target, cap=None, atr=None,
         out["arm_note"] = "回到 %.2f 以下再判（结构止损下方不接飞刀）" % entry
         return _reject("现价 %.2f 已在止损 %.2f 下方，不接飞刀。" % (price, plan_stop_orig))
     if target is None:
-        out["arm_price"] = None
-        out["arm_note"] = ""
-        return _reject("计划无目标价，赔率算不出（不是买点）。先补 target 再判。")
+        # ★ 三件套②前置豁免（strong_mode）：海阔天空 + 强势结构 + 硬止损 ⇒
+        #   不设固定目标、用移动止损管理，跳过「无目标价」硬闸（原闸在更下游，
+        #   不豁免会因 rr=None 反复自相矛盾）。弱势票仍照原逻辑拒。
+        if sea_sky and _trial_eligible:
+            pass   # 走到下游挂单/仓位段；移动止损语义已在 out["sea_sky"] 标注
+        else:
+            out["arm_price"] = None
+            out["arm_note"] = ""
+            if sea_sky:
+                return _reject("海阔天空但非强势票/硬止损缺失，不启用免目标闸（防买垃圾股）。")
+            return _reject("计划无目标价，赔率算不出（不是买点）。先补 target 再判。")
 
     tape = partial_session_tape(minutes, pre=pre)
     day_open = None
@@ -1586,17 +1645,27 @@ def decide_us(day, summary, entry, stop, target, cap=None, atr=None,
         zone_lo=zone_lo, zone_hi=zone_hi, entry_plan=entry, cap=buy_cap,
         mode=mode, ride_state=ride_state, bars=daily_bars, day_low=day_low,
         day_low_final=low_final, day_chg_pct=day_chg,
-        channel_expired=channel_expired, reaches_deep=reaches_deep, atr=atr)
+        channel_expired=channel_expired, reaches_deep=reaches_deep, atr=atr,
+        # ★ 三件套③：强势小仓票挂单选择也用试错档 R，否则浅档在
+        #   「结构分不清且浅档盈亏比不足」处被拒，R 闸豁免永远走不到。
+        rr_min=rr_min_eff)
+    # ★ 三件套②：海阔天空 target=None 时，select_us_hang 会因「没有计划目标」
+    #   直接不追。给它一个**仅用于挂单定位**的前瞻锚（现价+2.5ATR，与
+    #   auto_plan_us 同口径），不改报告里的 target=None（仍标移动止损管理）。
+    _hang_target = target
+    if target is None and sea_sky and _trial_eligible:
+        _hang_target = round_px(price + 2.5 * float(atr or 0.0))
+    sel_target = _hang_target if _hang_target is not None else target
     use_veto = (isinstance(structure_plan, dict)
                 and structure_plan.get("recommend") is False)
     if use_veto:
-        sel = apply_us_hang(price, stop, target, plan=structure_plan, **hang_kw)
+        sel = apply_us_hang(price, stop, sel_target, plan=structure_plan, **hang_kw)
         if not sel.get("emit"):
             note = structure_plan.get("note") or "预案未推荐，结构不是突破或回踩。"
             return _reject(note)
     else:
         hang_kw.pop("atr", None)
-        sel = select_us_hang(price, stop, target, **hang_kw)
+        sel = select_us_hang(price, stop, sel_target, **hang_kw)
     out["hang_tier"] = sel["tier"]
     out["hang_px"] = sel["hang"]
     out["hang_anchor"] = sel["anchor"]
@@ -1652,17 +1721,34 @@ def decide_us(day, summary, entry, stop, target, cap=None, atr=None,
                 out["stop"] = second["stop"]
             return _reject(why)
 
+    # ★ 三件套②③（strong_mode）：R 门槛分级 + 海阔天空免 R 闸。
+    #   ⚑ 诊断字段 _trial_eligible / rr_min_eff 已在 out 初始化前算好（前置闸也可见）。
+    #   豁免硬前提：强势结构 + 硬止损在位；仓位天然受账户×1.5% 预算约束。
+    trial_note = ""
+    if _trial_eligible:
+        trial_note = "强势票小仓试错档 R≥%.1f（硬止损 %.2f 在位）" % (TRIAL_RR, stop)
+
     if not out.get("second_look"):
         if buy_cap is not None and price > buy_cap + 1e-9:
+            # 海阔天空（target=None）时 resolve_cap_us 只给显式 cap，无 R 闸 cap；
+            # 有显式 cap 仍须遵守，不能用「免 R 闸」越过用户硬约束。
             reason = "现价 %.2f 高于买入上限 %.2f（R 不足或超计划上限）。" % (price, buy_cap)
             if sel["hang"] is not None and sel["hang"] <= buy_cap + 0.01:
                 out["arm_price"] = sel["hang"]
                 out["arm_note"] = "%s %s" % (sel["tier"], sel["anchor"] or "")
                 reason += "%s挂 %.2f 仍有效，不追现价。" % (sel["tier"], sel["hang"])
             return _reject(reason)
-        if rr is None or rr < RR_QUALIFIED:
-            return _reject("现价盈亏比 %s，低于 %.1f。" % (
-                ("%.2f" % rr) if rr is not None else "—", RR_QUALIFIED))
+        # 海阔天空强突破：target=None ⇒ rr=None，早先一刀切否决（规则说让利润
+        # 奔跑、执行闸说无 R 不买，自相矛盾）。strong_mode + 强势结构才放行，
+        # 改用移动止损管理（out 标 sea_sky，下游持仓按 hold_winners 移动止损）。
+        if sea_sky and _trial_eligible:
+            trial_note = "海阔天空·移动止损管理（不设固定目标）｜" + trial_note
+        elif rr is None or rr < rr_min_eff:
+            if sea_sky:
+                return _reject("海阔天空但非强势票/硬止损缺失，不启用免 R 闸（防买垃圾股）。")
+            return _reject("现价盈亏比 %s，低于 %.1f%s。" % (
+                ("%.2f" % rr) if rr is not None else "—", rr_min_eff,
+                "（小仓试错档）" if _trial_eligible else ""))
         if sel["tier"] == HANG_PASS or sel["hang"] is None:
             return _reject(sel["why"])
         if price > sel["hang"] + 0.01:
@@ -1709,10 +1795,13 @@ def decide_us(day, summary, entry, stop, target, cap=None, atr=None,
     out["size"] = size
     out["arm_price"] = None
     out["arm_note"] = ""
-    out["reason"] = ("%s。%s限价 %.2f，止损 %.2f，目标 %s，现价 R %s。"
+    out["reason"] = ("%s。%s限价 %.2f，止损 %.2f，目标 %s，现价 R %s%s。"
                      % (tag, tier_txt, limit_buy, stop,
                         ("%.2f" % target) if target is not None else "—",
-                        ("%.2f" % rr) if rr is not None else "—"))
+                        ("%.2f" % rr) if rr is not None else "—",
+                        ("｜" + trial_note) if trial_note else ""))
+    if dyn_applied:
+        out["reason"] += "｜" + dyn_note
     return out
 
 
@@ -1842,6 +1931,9 @@ def main(argv=None):
                          "双确认阶段2才放行做多，冲突以新规则为主）")
     ap.add_argument("--no-pulse", action="store_true",
                     help="关闭市场脉搏缩仓（默认开：只缩放仓位、不否决开仓）")
+    ap.add_argument("--strong", action="store_true",
+                    help="强势龙头票三件套（默认关）：①动态止损上移 ②海阔天空免R闸 "
+                         "③小仓R门槛1.5→0.8；硬前提=强势结构+硬止损，不满足仍1.5硬闸")
     ap.add_argument("--asof", default=None,
                     help="回放时刻 HH:MM（默认按 ET 时钟；北京时间须配 --asof-tz BJ）")
     ap.add_argument("--asof-tz", choices=["ET", "BJ"], default="ET",
@@ -1969,7 +2061,8 @@ def main(argv=None):
                   atr_extension=(plan or {}).get("atr_extension"),
                   daily_bars=(stats or {}).get("bars"),
                   quote_fresh=_quote_fresh,
-                  quote_note=day.get("quote_note") or "")
+                  quote_note=day.get("quote_note") or "",
+                  strong_mode=bool(getattr(args, "strong", False)))
     # ★ 均线生命周期方向主闸（老罗 2026-12-01：日线50/150/200 + 周线10/30/40 双确认）
     #   挂在 decide_us() 出口，不改核心回归结构；样本不足/异常 ⇒ 放行。
     if not getattr(args, "no_lifecycle", False):
