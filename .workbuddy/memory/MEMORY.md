@@ -26,7 +26,7 @@
 | `high-gate` | 判涨太多 / 防追高 |
 | `selection` | 选股排序 / 股性 |
 | `session-relative-strength` | 同日多只候选选哪只 / 开盘抗跌性排序 |
-| `blacklist-hard-exclusion` | 立项 / 选股前必查 |
+| `blacklist-hard-exclusion` | 立项 / 选股前必查 / 拉黑时（含体验型拉黑，非仅监管黑历史） |
 | `wyckoff-stage` | 判阶段 / 排雷 |
 | `chip-large-cap` | 大盘股筹码口径 |
 | `broker-ignition` | 券商 / 点火 / 有没有抬轿人 |
