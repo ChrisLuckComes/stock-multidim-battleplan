@@ -119,7 +119,11 @@ def test_annotate_gate_writes_verdict_and_brief(monkeypatch):
         "stage": "markup", "stage_cn": "上涨", "src": "tx"})
     out = SS.annotate_gate(rows, asof="2026-11-25", verbose=False)
     assert out[0]["gate"]["verdict"] == "pass"
-    assert out[1]["gate"]["verdict"] == "unknown"
+    # ⚑ 2026-12-04 新口径：扫描层 rs_hard=False，RS 未验证/后排降为软标注、不阻塞。
+    #   威科夫 markup 已过且 life 未接入 ⇒ pass（RS 不再能把结论压成 unknown）。
+    #   「unknown 不假装通过」的语义由 test_gate_view_unknown_is_not_pass 单独守。
+    assert out[1]["gate"]["verdict"] == "pass"
+    assert any("软约束" in x for x in out[1]["gate"]["soft"])
     brief = out[0]["sector_rs_brief"]
     assert brief["tier"] == "front" and brief["tier_cn"] == "板块前列", (
         "sector_rs_brief 必须带 tier 键，否则「强度×板块RS」排序全退化到 0 档")

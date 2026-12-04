@@ -103,16 +103,25 @@ is_legacy = GV.is_legacy
 
 
 def _life_of(bars, code):
-    """均线生命周期（复用威科夫已取的同一份日线，零额外取数）。
+    """均线生命周期 + 首次转入标记（复用威科夫已取的同一份日线，零额外取数）。
 
     bars 不足 220 根 ⇒ classify 自己回 ok=False ⇒ 闸 unknown 放行（不误杀新股）。
+    ⚑ 2026-12-04：同一份 bars 再算 `entry`（首次进入 P1/P2），作为选股模式
+      「下跌趋势转上升趋势」的买点标记挂在 life 内，供名单/报告读取。
     """
-    from gates.ma_lifecycle import classify
+    from gates.ma_lifecycle import classify, just_entered
     try:
-        return classify(bars, sym=code)
+        life = classify(bars, sym=code)
+        try:
+            life["entry"] = just_entered(bars, sym=code)
+        except Exception as e:                  # noqa: BLE001
+            life["entry"] = {"entered": False, "ok": False,
+                             "reason": "首次转入判定失败：%s" % e}
+        return life
     except Exception as e:                      # noqa: BLE001
         return {"ok": False, "allow_long": False, "stage": None,
-                "verdict": "均线生命周期计算失败：%s" % e, "day": {}, "week": {}}
+                "verdict": "均线生命周期计算失败：%s" % e, "day": {}, "week": {},
+                "entry": {"entered": False, "ok": False, "reason": "均线计算失败"}}
 
 
 def _wy_one(code, name):
@@ -197,6 +206,7 @@ def annotate_gate(rows, asof=None, workers=8, verbose=True):
         #   用本地库结论放行 = 假 pass。这里把阶段降成 unknown（名次仍留着给人看）。
         wy_g = wy
         life_arg = wy.get("life")
+        entry = ((life_arg or {}).get("entry") or {}) if wy.get("src") != "db" else {}
         if wy.get("src") == "db":
             if wy.get("stage") not in (None, "unknown", "distribution"):
                 wy_g = dict(wy)
@@ -209,7 +219,17 @@ def annotate_gate(rows, asof=None, workers=8, verbose=True):
                                  "verdict": "本地库（非腾讯前复权）⇒ 不作放行依据，未参与判定"}
         else:
             r["ma_lifecycle"] = life_arg
-        r["gate"] = EG.judge(rs, wy_g, life_arg)
+        # ⚑ 2026-12-04 新选股模式「首次进入 P1/P2」= 买点标记（提升到行首层，
+        #   不可信源不标记）。只标记、不参与闸门判定 —— 闸门仍只认威科夫+双均线。
+        r["ma_entry"] = {
+            "entered": bool(entry.get("entered")),
+            "ok": bool(entry.get("ok")),
+            "today_tier": entry.get("today_tier"),
+            "prev_tier": entry.get("prev_tier"),
+            "reason": entry.get("reason") or "未取到可信均线数据",
+        }
+        r["gate"] = EG.judge(rs, wy_g, life_arg,
+                             rs_hard=False, mode=r.get("mode"))
         r["sector_rs_brief"] = {
             "sector": rs.get("sector"), "rank": rs.get("rank"),
             "n_ranked": rs.get("n_ranked"), "pct": rs.get("pct"),
@@ -254,6 +274,16 @@ def _chip_cell(r):
     return "%s·%s%%" % (s.get("state") or "—", s.get("scr90"))
 
 
+def _entry_cell(r):
+    """首次进入 P1/P2 标记（选股模式「下跌转上升」买点）。"""
+    e = r.get("ma_entry") or {}
+    if e.get("entered"):
+        return "★首入 P%s←P%s" % (e.get("today_tier"), e.get("prev_tier"))
+    if e.get("today_tier") in (1, 2):
+        return "连续 P%s" % e.get("today_tier")
+    return "—"
+
+
 def _verdict(r):
     v = gate_verdict(r)
     star = " ★推" if r.get("recommend") else ""
@@ -288,10 +318,14 @@ def render_report(rows, out_md, label=None):
     L.append("## 漏斗\n")
     L.append("- 战法信号 **%d** → 闸门通过 **%d** → ★推荐 **%d**（未验证 %d 只单列，不算通过）\n"
              % (total, len(allow), len(star), len(unk)))
+    n_entry = sum(1 for r in rows if (r.get("ma_entry") or {}).get("entered"))
     L.append("## 读表说明\n")
-    L.append("- **闸门**=两条必要条件：① 板块内 RS 不在后排（分位 <40% 否决）"
-             "② 威科夫不是派发。两条都验证通过才算「允许」；")
-    L.append("- **未验证** = 映射表未覆盖 / 威科夫过渡或下跌 / 数据滞后 ⇒ 不否决也不放行，需人工看；")
+    L.append("- **闸门（2026-12-04 新口径）=两条硬闸**：① 威科夫不是派发 "
+             "② 双均线在 P1/P2（短多 `ma_bull_align` 豁免）。**板块RS 已降级为软标注、不否决**；")
+    L.append("- **均线首入** = 选股模式「下跌趋势转上升趋势」：昨日 P3/P4 → 今日首次进 P1/P2 "
+             "⇒ 买点；连续在档标「连续 Pn」，**只报第一天**；")
+    L.append("- 首个转入 **%d** 只（本列命中即买点，仍须过两条硬闸）\n" % n_entry)
+    L.append("- **未验证** = 威科夫未算 / 均线样本不足 / 数据滞后 ⇒ 不否决也不放行，需人工看；")
     L.append("- **筹码**列仅参考，**已不作闸门**（吸筹 −0.08% 噪音、锁仓 +0.82% 近无效、"
              "拉升 −1.72% 反向、派发 −6.66% 已被威科夫吸收）。\n")
     for m in MODE_ORDER:
@@ -304,12 +338,12 @@ def render_report(rows, out_md, label=None):
                  % (MODE_CN.get(m, m), len(grp), nal,
                     sum(1 for r in grp if gate_verdict(r) == "deny"),
                     sum(1 for r in grp if gate_verdict(r) == "unknown")))
-        L.append("| 代码 | 名称 | 现价 | 买区 | 止损 | t1 | R(rr1) | 板块RS | 威科夫 | 结论 | 筹码参考 |")
-        L.append("|---|---|---|---|---|---|---|---|---|---|---|")
+        L.append("| 代码 | 名称 | 现价 | 买区 | 止损 | t1 | R(rr1) | 均线首入 | 板块RS | 威科夫 | 结论 | 筹码参考 |")
+        L.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
         for r in grp:
-            L.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            L.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
                 r.get("code"), r.get("name"), r.get("spot"), _zone(r),
-                r.get("stop"), r.get("t1"), r.get("rr1"),
+                r.get("stop"), r.get("t1"), r.get("rr1"), _entry_cell(r),
                 _rs_cell(r), _wy_cell(r), _verdict(r), _chip_cell(r)))
     L.append("")
     open(out_md, "w", encoding="utf-8").write("\n".join(L))
@@ -474,16 +508,17 @@ def render_report_html(rows, out_html, date=None):
             rc = {"pass": "allow", "deny": "rej"}.get(v, "unk")
             trs.append(
                 "<tr class='%s'><td class='code'>%s</td><td class='nm'>%s</td><td>%s</td>"
-                "<td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"
+                "<td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"
                 "<td>%s</td><td>%s</td></tr>" % (
                     rc, r.get("code"), r.get("name"), _num(r.get("spot")),
                     zcell(r), _num(r.get("stop")), _num(r.get("t1")),
-                    _num(r.get("rr1")), rscell(r), wycell(r), vbadge(r), chipcell(r)))
+                    _num(r.get("rr1")), _entry_cell(r), rscell(r), wycell(r),
+                    vbadge(r), chipcell(r)))
         sections += ("<section><h2>▸ %s <span class='cnt'>%d 只 · 通过 <b>%d</b> / 否 %d / "
                      "未验证 %d</span></h2>"
                      "<table><tr><th>代码</th><th>名称</th><th>现价</th><th>买区</th><th>止损</th>"
-                     "<th>t1</th><th>R(rr1)</th><th>板块RS</th><th>威科夫</th><th>结论</th>"
-                     "<th>筹码参考</th></tr>%s</table></section>"
+                     "<th>t1</th><th>R(rr1)</th><th>均线首入</th><th>板块RS</th><th>威科夫</th>"
+                     "<th>结论</th><th>筹码参考</th></tr>%s</table></section>"
                      % (MODE_CN.get(m, m), len(grp), nal, nrej, nunk, "\n".join(trs)))
 
     dstr = date or "（见上游 scan_warfare 报告）"
@@ -628,6 +663,8 @@ def main(argv=None):
                     help="跳过筹码体检（只跑闸门；高位闸会因 main_cost 缺失标「无法判定」）")
     ap.add_argument("--no-gate", action="store_true",
                     help="跳过闸门（只做筹码体检，排障/对比旧口径用）")
+    ap.add_argument("--lifecycle-entry", action="store_true",
+                    help="选股模式「下跌趋势转上升趋势」：只输出首次进入 P1/P2 且过两条硬闸的票")
     ap.add_argument("--out-dir", default=os.path.join(ROOT, "out_cn"))
     ap.add_argument("--workers", type=int, default=6,
                     help="并行线程数（默认 6；筹码资金流 4 秒软超时、威科夫取数同池）")
@@ -669,6 +706,15 @@ def main(argv=None):
         print("闸门体检（板块RS + 威科夫）…")
         rows = annotate_gate(rows, asof=date_str, workers=max(4, args.workers),
                              verbose=True)
+
+    # ⚑ 2026-12-04 选股模式：只留「首次进入 P1/P2」且闸门通过的票
+    if args.lifecycle_entry:
+        before = len(rows)
+        rows = [r for r in rows
+                if (r.get("ma_entry") or {}).get("entered")
+                and gate_verdict(r) == "pass"]
+        print("  【首次转入模式】%d → %d 只（昨日 P3/P4 → 今日 P1/P2 且过两条硬闸）"
+              % (before, len(rows)))
 
     allow, deny, unk, star = _count(rows)
     with open(out, "w", encoding="utf-8") as f:

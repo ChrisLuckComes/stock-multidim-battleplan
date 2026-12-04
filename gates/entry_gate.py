@@ -97,7 +97,7 @@ def _txt(v):
     return "" if v is None else str(v)
 
 
-def judge(rs=None, wy=None, life=None):
+def judge(rs=None, wy=None, life=None, rs_hard=True, mode=None):
     """多路标注 → 闸门结论。
 
     参数
@@ -105,31 +105,46 @@ def judge(rs=None, wy=None, life=None):
     rs   : dict | None  —— `sector_rs.assess()` 结果（读 verdict/tier/rank/n_ranked/sector）
     wy   : dict | None  —— `wyckoff_stage.stage_of()` 结果（读 stage/stage_cn）
     life : dict | None  —— `ma_lifecycle.classify()` 结果（读 allow_long/ok/stage/verdict）
+    rs_hard : bool —— 板块 RS 是否作硬闸（老罗 2026-12-04 新口径：**扫描层传 False，
+        RS 降级为软标注、不否决**；默认 True 保持旧调用/旧报告/单测不变）
+    mode : str | None —— 战法 mode。老罗 2026-12-04「短多豁免双均线」：
+        `ma_bull_align` 时 life 的 P3/P4 不否决，标 `life_exempt=True`。
+        ⚑ 覆盖旧规则「短多不豁免」（ma-lifecycle.md 2026-12-01），仅本参数生效时改变。
 
     ⚑ `life` 传 None = 未接入（向后兼容，不参与判定、不改旧结论）；
     传 dict 才作为第三条必要条件参与。扫描层与报告层必须都传，否则两套口径。
 
     返回
     ----
-    dict: {verdict, verdict_cn, fails[], oks[], unk[], reason_cn, is_gate}
+    dict: {verdict, verdict_cn, fails[], oks[], unk[], soft[], reason_cn, is_gate,
+           life_exempt, rs_hard}
+      soft[] = 软约束标注（RS 降级 / 短多豁免），只解释、不参与 verdict。
     """
     rs = rs if isinstance(rs, dict) else {}
     wy = wy if isinstance(wy, dict) else {}
-    fails, oks, unk = [], [], []
+    fails, oks, unk, soft = [], [], [], []
+    rs_hard = bool(rs_hard)
+    mode_short = (mode == "ma_bull_align")
 
-    # ① 板块内 RS
+    # ① 板块内 RS（老罗 2026-12-04：扫描层 rs_hard=False ⇒ 降级软标注）
     rv = _txt(rs.get("verdict")) or "unknown"
     rk = rs.get("rank")
     nr = rs.get("n_ranked")
     sec = _txt(rs.get("sector")) or "板块"
     if rv == "deny":
-        fails.append("板块 RS 后排：%s 内第 %s/%s 名（分位 %s%%）—— %s"
-                     % (sec, rk, nr, _pct(rs.get("pct")), NUM_BACK))
+        if rs_hard:
+            fails.append("板块 RS 后排：%s 内第 %s/%s 名（分位 %s%%）—— %s"
+                         % (sec, rk, nr, _pct(rs.get("pct")), NUM_BACK))
+        else:
+            soft.append("板块 RS 后排（%s 第 %s/%s 名，软约束·不否决）"
+                        % (sec, rk, nr))
     elif rv == "pass":
         oks.append("板块 RS %s（%s 第 %s/%s 名）"
                    % (_txt(rs.get("tier_cn")) or "非后排", sec, rk, nr))
-    else:
+    elif rs_hard:
         unk.append("板块 RS 未验证（%s）" % (_txt(rs.get("action_cn")) or "无法定位"))
+    else:
+        soft.append("板块 RS 未验证（软约束·不否决）")
 
     # ② 威科夫
     ws = _txt(wy.get("stage"))
@@ -165,33 +180,47 @@ def judge(rs=None, wy=None, life=None):
             else:
                 oks.append("均线 P1 优先档（日线+周线多头排列，价在短均上方）")
         elif life.get("ok"):
-            life_ok = False
-            fails.append("均线生命周期 P%s（日线%s / 周线%s）—— 不在均线上方，不做多"
-                         % (tier or "3/4", dcn or "?", wcn or "?"))
+            if mode_short:
+                # ⚑ 老罗 2026-12-04：短多豁免双均线（覆盖旧「短多不豁免」）
+                life_ok = True
+                soft.append("均线 P%s（日线%s / 周线%s）—— 短多战法豁免双均线闸"
+                            % (tier or "3/4", dcn or "?", wcn or "?"))
+            else:
+                life_ok = False
+                fails.append("均线生命周期 P%s（日线%s / 周线%s）—— 不在均线上方，不做多"
+                             % (tier or "3/4", dcn or "?", wcn or "?"))
         else:
             unk.append("均线生命周期未验证（日线%s / 周线%s）"
                        % (dcn or "样本不足", wcn or "样本不足"))
 
+    # RS 软口径下：deny 不再阻塞 pass；unknown 也不再阻塞（与 rs_hard=True 旧行为区分）
+    rs_ok = rv == "pass" or (not rs_hard and rv != "pass")
     if fails:
         verdict = "deny"
         reason = "；".join(fails)
-    elif rv == "pass" and (ws in WY_OK or wy_neutral) and (life_ok is True or not life_given):
-        # life 缺省 ⇒ 旧行为；life 已接入 ⇒ 必须明证 stage2/P2 才算 pass
+    elif rs_ok and (ws in WY_OK or wy_neutral) and (life_ok is True or not life_given):
+        # life 缺省 ⇒ 旧行为；life 已接入 ⇒ 必须明证 stage2/P2（短多豁免算明证）
         verdict = "pass"
         reason = "必要条件都验证通过：" + "、".join(oks)
+        if soft:
+            reason += "；软约束：" + "、".join(soft)
     else:
         verdict = "unknown"
         reason = "未验证：" + ("；".join(unk) if unk else "缺数据") + "（不否决也不放行）"
+        if soft:
+            reason += "；软约束：" + "、".join(soft)
 
     return {
         "verdict": verdict,
         "verdict_cn": VERDICT_CN[verdict],
-        "fails": fails, "oks": oks, "unk": unk,
+        "fails": fails, "oks": oks, "unk": unk, "soft": soft,
         "reason_cn": reason,
         "rs_verdict": rv, "wy_stage": ws, "wy_neutral": wy_neutral,
         "life_stage": _txt(life.get("stage")) if life_given else None,
         "life_gate": life_ok,
         "life_tier": life_tier,
+        "life_exempt": bool(mode_short and life_given),
+        "rs_hard": rs_hard,
         "is_gate": True,
     }
 
@@ -219,13 +248,17 @@ def summary_line(g):
         tags = []
         if g.get("life_tier") == 2:
             tags.append("P2次级")
+        if g.get("life_exempt"):
+            tags.append("短多豁免均线")
+        if g.get("rs_hard") is False and g.get("rs_verdict") == "deny":
+            tags.append("RS软")
         if g.get("wy_neutral"):
             # 中性放行要分清是哪种不表态：过渡（没方向）与下跌（有方向但交均线判）
             tags.append("威下跌" if g.get("wy_stage") == "markdown" else "威过渡")
         return "通过·" + "+".join(tags) if tags else "通过"
     if v == "deny":
         tags = []
-        if g.get("rs_verdict") == "deny":
+        if g.get("rs_verdict") == "deny" and g.get("rs_hard") is not False:
             tags.append("板块后排")
         if g.get("wy_stage") in WY_BAD:
             tags.append("威科夫派发")
@@ -374,6 +407,32 @@ def _selftest():
     chk(summary_line(g) == "通过·P2次级+威下跌", "下跌+P2 两个降档标记都要出")
     g = judge(RS_PASS, {"stage": "markdown", "stage_cn": "下跌"}, LIFE_UP)
     chk(g["verdict"] == "pass" and summary_line(g) == "通过·威下跌", "下跌 + P1 应 pass 且标下跌")
+
+    # ── 2026-12-04 新口径：RS 软闸 + 短多豁免双均线 ───────────────────────
+    g = judge(RS_DENY, {"stage": "markup"}, LIFE_UP, rs_hard=False)
+    chk(g["verdict"] == "pass", "RS 软口径下后排不应否决")
+    chk(g["rs_hard"] is False and any("软约束" in x for x in g["soft"]),
+        "RS 降级要落 soft 标注")
+    chk("RS软" in summary_line(g), "短句要标 RS软")
+
+    # RS 软口径下威科夫派发仍是硬闸（老罗「威科夫要过」）
+    chk(judge(RS_DENY, {"stage": "distribution"}, LIFE_UP, rs_hard=False)["verdict"] == "deny",
+        "RS 软口径下威科夫派发仍必须否决")
+    chk(judge(RS_DENY, {"stage": "markup"}, LIFE_FLAT, rs_hard=False)["verdict"] == "deny",
+        "RS 软口径下 P3 仍必须否决（只剩威科夫+双均线两条硬闸）")
+
+    # 短多豁免：P3/P4 在 ma_bull_align 下不否决；其他 mode 仍否决
+    g = judge(RS_PASS, {"stage": "markup"}, LIFE_FLAT, mode="ma_bull_align")
+    chk(g["verdict"] == "pass" and g["life_exempt"] is True,
+        "短多豁免 P3（覆盖旧「短多不豁免」）")
+    chk("短多豁免均线" in summary_line(g), "短句要标短多豁免")
+    chk(judge(RS_PASS, {"stage": "markup"}, LIFE_DOWN,
+              mode="ma_bull_align")["verdict"] == "pass", "短多豁免 P4")
+    chk(judge(RS_PASS, {"stage": "markup"}, LIFE_FLAT,
+              mode="platform_break")["verdict"] == "deny", "非短多 mode 不豁免")
+    # 短多也不豁免威科夫派发
+    chk(judge(RS_PASS, {"stage": "distribution"}, LIFE_FLAT,
+              mode="ma_bull_align")["verdict"] == "deny", "短多不豁免威科夫派发")
 
     print("entry_gate 自检通过：%d 项" % ok)
 

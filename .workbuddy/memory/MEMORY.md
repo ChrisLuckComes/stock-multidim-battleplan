@@ -2,7 +2,8 @@
 
 > 引擎 `rule123.py`｜威科夫 `gates/wyckoff_stage.py`（排雷：派发/下跌不参与）｜
 > 均线闸 `gates/ma_lifecycle.py`（日线50/150/200+周线10/30/40 双确认）｜
-> 开仓闸 `gates/entry_gate.py`＝板块RS+威科夫+均线 **三条必要条件**｜筹码闸已于 2026-11-25 删除
+> 开仓闸 `gates/entry_gate.py`：默认＝RS+威科夫+均线三条；**扫描层新口径（12-04）＝威科夫+均线两条硬闸**
+> （RS 降软、短多豁免均线）｜筹码闸已于 2026-11-25 删除
 > 本地池 `watch/watch_cn.json`｜资料库真源 database-id `eLKj7AvdWJyFmHYP6bCmku`
 > 解释器 `C:/Users/luoyu/.workbuddy/binaries/python/versions/3.13.12/python3.exe`（无 python.exe）
 > 环境已补：pytest 9.2.0 + tzdata（2026-12-01，直接 `python3.exe -m pytest tests/ -q`）
@@ -11,7 +12,7 @@
 
 | 文件 | 何时读 |
 |---|---|
-| `buy-modes` | 判买点 / 排 mode 链 |
+| `buy-modes` | 判买点 / 排 mode 链 / **下跌转上升首入（第9种选股模式）** |
 | `cycle-stage` | 问什么阶段/到顶了吗/是底吗 |
 | `ma-lifecycle` | 判趋势 / 能不能做多 / 新规则冲突 |
 | `exit-rules` | 每次持仓去留（§A0 斩断 / §A0-B 锁利） |
@@ -83,6 +84,11 @@
    海阔天空 target=None 被自相矛盾否决 / 5股试错套标准仓 1.5 门槛）。改法：① dynamic_structure
    止损上移收紧 ②海阔天空免目标闸+R闸走移动止损 ③小仓 R 门槛 1.5→0.8（TRIAL_RR）。
    **硬前提**：强势结构+硬止损在位，弱票仍 1.5 闸。默认关⇒震荡市 R 框架否决权不变。
+29. **第9种=选股模式「下跌趋势转上升趋势」（2026-12-04）**：**非战法、不动 rule123**；
+   触发＝昨日 P3/P4 → 今日首次进 P1/P2（`just_entered`，连续在档只报第一天）。
+   **扫描层两条硬闸＝威科夫+双均线，RS 降软不否决，短多 `ma_bull_align` 豁免均线**（不豁免威科夫）。
+   ⚑ 覆盖铁律26「短多不豁免」与「RS 硬闸」，**仅 `rs_hard=False` 新口径生效、默认参数旧行为不变**。
+   用法 `python screener/scr_sweep.py --lifecycle-entry`。细则 `buy-modes`。
 
 ## 记忆维护
 

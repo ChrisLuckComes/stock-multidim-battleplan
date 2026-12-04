@@ -278,6 +278,61 @@ def classify(bars, sym=None):
     }
 
 
+def just_entered(bars, sym=None):
+    """★ 选股模式「下跌趋势转上升趋势」：昨日不在 P1/P2、今日首次进入 P1/P2。
+
+    老罗 2026-12-04 定的第 9 种**筛选口径**（非战法、不动 rule123）：
+    「刚好满足双均线系统的股（可以是跌破又收回，也可以是刚好站上）就是买点」。
+
+    判据（`classify` 的两档放行口径，零新增门槛）：
+      今日 tier ∈ (1, 2)  AND  昨日 tier ∉ (1, 2)
+    两种形态都覆盖：
+      - 「刚好站上」：昨日 P3（价在 MA50 下方）→ 今日站上 ⇒ entered
+      - 「跌破又收回」：昨日 P3/P4（跌破）→ 今日收回 ⇒ entered
+      - 「连续在 P1/P2」：昨日也在 ⇒ **不算**，只报第一天
+
+    返回
+    ----
+    {entered, today_tier, prev_tier, today, prev, ok, reason}
+      entered   : bool，仅「首次转入」为真
+      today_tier: 今日档位（1/2/3/4/None）
+      prev_tier : 昨日档位
+      ok        : 昨今日都算得出（样本不足 ⇒ False）
+      reason    : 中文说明，报告直接引用
+
+    ⚑ fail-open：昨日样本不足 ⇒ entered=False、ok=False，**不误报买点**，也不否决。
+    ⚑ 本函数纯函数、不联网、零取数；bars 旧→新，需 ≥ 330 根（周线 60 根）。
+    """
+    today = classify(bars, sym=sym)
+    # 昨日 = 去掉最后一根日线；周线由 resample_weekly 按剩余日线重新聚合，
+    # 与「当日收盘后才定型」口径一致（不会把今日半根 bar 混进昨日判定）。
+    prev_bars = list(bars or [])[:-1]
+    prev = classify(prev_bars, sym=sym)
+    tt, pt = today.get("tier"), prev.get("tier")
+    ok = bool(today.get("ok") and prev.get("ok"))
+    entered = bool(ok and tt in (1, 2) and pt not in (1, 2))
+    if not ok:
+        reason = "昨/今日均线样本不足（今日ok=%s/昨日ok=%s）⇒ 不报首次转入" % (
+            today.get("ok"), prev.get("ok"))
+    elif entered:
+        reason = ("首次转入 P%s（%s）：昨日 P%s（%s）→ 今日站上短均"
+                  "（日线收%.2f vs MA50 %.2f / 周线收%.2f vs MA10 %.2f）"
+                  % (tt, today.get("tier_cn"), pt, prev.get("tier_cn"),
+                     (today.get("day") or {}).get("close") or 0,
+                     (today.get("day") or {}).get("ma_short") or 0,
+                     (today.get("week") or {}).get("close") or 0,
+                     (today.get("week") or {}).get("ma_short") or 0))
+    elif tt in (1, 2):
+        reason = "连续在 P%s（昨日 P%s）⇒ 非首次转入，只报第一天" % (tt, pt)
+    else:
+        reason = "今日 P%s（%s）⇒ 未进入 P1/P2" % (tt, today.get("tier_cn") or "?")
+    return {
+        "entered": entered, "ok": ok,
+        "today_tier": tt, "prev_tier": pt,
+        "today": today, "prev": prev, "reason": reason,
+    }
+
+
 _FETCH_N = 330          # 日线需 MA200+斜率20=220；周线需 40+20=60周≈300日 ⇒ 取330
 
 
