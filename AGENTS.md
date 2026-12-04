@@ -359,26 +359,20 @@ P95 就被撑高，**明显在吸筹的票也会算出 SCR90 20%+ 被判「发�
 
 ---
 
-### 1g. 通达信协议兜底（fetch/tdx_client.py · ⛔ 2026-10-28 起作废，不要启用）
+### 1g. 通达信协议兜底（⛔ 2026-10-28 起整节作废）
 
-> ⛔ **2026-10-28 老罗：「通达信现在用不了了，要收费。」**
-> 通达信行情源不再免费可用 ⇒ 本节**整节作废**，`ASH_TDX_FALLBACK` **永远不要设成 1**，
-> `pip install tdxpy` 也不用装（不装时 `enabled()` 返回 False，主路径零影响）。
+> ⛔ **2026-10-28 老罗：「通达信现在用不了了，要收费。」** 通达信行情源不再免费可用：
+> TDX MCP 连接器（`tdx_lookup` / `tdx_quotes` / `tdx_kline` / `tdx_security_deep_info`）、
+> `fetch/tdx_client.py` 协议兜底、`fetch/snapshot_from_tdx.py` 与快照目录 `data/tdx/` **全部停止使用**；
+> `ASH_TDX_FALLBACK` 永远不要设 1，不要装 tdxpy / mootdx。
+>
 > **主链路本来就不依赖它**：sina（主）→ baostock（次）→ 空；收盘增量走
 > `ensure_today_bars`（新浪日K + 腾讯分钟线合成），与通达信无关。
-> 另外 `fetch/snapshot_from_tdx.py` 与 tdx 连接器快照目录（`data/tdx/`）同样停止使用，
-> 需要落盘快照时改用 `fetch/fetch_market.py` 的输出。**不要再去装/试 tdxpy、mootdx。**
+> 需要落盘快照时用仓库根目录的 `fetch_market.py --out` 写到 `data/`。
 >
-> 以下为历史记录（2026-10-19 老罗拍板「1,2,3」时的口径），仅作备查：
-
-- ⚑⚑ **三条铁律**（代码 docstring 同款，改前必读）：
-  1. **默认关** —— 不设环境变量就不联网、零行为变化；
-  2. **钉死服务器**（2026-10-19 实证可用的 8 个国泰君安 IP 短名单），**绝不 mootdx bestip 自动选站**（≈ping 104 站的突发风暴 + 空站陷阱），**严禁运行时自动重探全部内置站**；
-  3. **低强度** —— 单次触发最多试 2 站（`ASH_TDX_MAX_SERVERS`）、连接后 0.4s 礼让、零并发、失败站 24h 冷却。
-- **服务器挂掉怎么办（老罗 2026-10-19 问）**：短名单内按序故障转移（最多 2 个）→ 全灭自动降级回现状（sina 空 → 返回空），**代码不作废**；`ASH_TDX_SERVER=127.0.0.1:7709` 可切本机通达信客户端（零封 IP 风险）；名单变更只靠显式改代码。
-- **口径**：TDX 协议 = 不复权原始价，与 sina（ash_bars 主源）**同口径**，可干净互换；成交量手→股已在出口换算。**screener（baostock 前复权）路径禁止接本源**（除权日前 TDX 高一个分红额）。
-- **依赖**：tdxpy 为可选依赖，未装则静默禁用；需在运行脚本的 Python 里 `pip install tdxpy`（或 `pip install mootdx`）。
-- CLI：`python fetch/tdx_client.py sh600036 -n 140`（显式调用即启用）；`--servers` 看短名单与冷却状态。回归 `python -m pytest tests/test_tdx_fallback.py -q`（全 mock tdxpy，零联网）。
+> 历史讨论（2026-10-19 的服务器短名单、CLI 用法、口径细节、环境变量）不再在本文档维护；
+> 追溯查 git history（`git log --all -- fetch/tdx_client.py`）。
+> `tests/test_tdx_fallback.py` 仅作代码存档，不是可用口径。
 
 ### 1h. baostock 次主力兜底（fetch/bao_fallback.py · 2026-10-19 老罗拍板「和其他源保持一致」）
 
