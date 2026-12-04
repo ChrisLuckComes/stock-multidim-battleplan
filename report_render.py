@@ -1389,7 +1389,8 @@ def build_combo_view(a, n, embed=False):
             "<p class='note'><b>单维筹码表判「不新开仓」，组合层按趋势背景解除</b>："
             "单维 <code>state_allow_new=%s</code> 只回答「只看筹码能不能开仓」；"
             "组合层按威科夫方向解除 ⇒ 以本卡为准。⚑ 筹码<b>已不作闸门</b>"
-            "（老罗 2026-11-25 定），开仓条件 = <b>板块 RS + 威科夫</b>。</p>"
+            "（老罗 2026-11-25 定），开仓硬闸 = <b>威科夫 + 双均线</b>；"
+            "板块 RS 已于 2026-12-04 降为排序参考、不否决。</p>"
             % esc(str(single)))
 
     reasons = r.get("reasons") or []
@@ -1424,7 +1425,8 @@ def build_combo_view(a, n, embed=False):
         "不是买入理由。正向依据 = <b>威科夫方向 + 均线（分步试仓第几步）+ 相对强度</b>。</p>")
     parts.append(
         "<p class='note'>本卡是<b>标注层</b>：不改 <code>recommend</code>、不改仓位与止损，"
-        "开仓仍需现役闸门（板块 RS 必要条件 / 顶部确认 / 扫雷 / 分步试仓）+ 盘中扳机。</p>")
+        "开仓仍需现役闸门（威科夫 + 双均线硬闸 / 顶部确认 / 扫雷 / 分步试仓）+ 盘中扳机；"
+        "板块 RS 只作排序参考、不否决。</p>")
     if not embed:
         parts.append("</div>")
     return "\n".join(parts)
@@ -1784,16 +1786,20 @@ def build_scr_gate(a, n):
 
 
 def build_entry_gate(a, n):
-    """★ 开仓闸门（老罗 2026-12-01 定：威科夫 + 均线生命周期）。
+    """★ 开仓闸门（老罗 2026-12-04 口径：威科夫 + 均线生命周期 两条硬闸）。
 
-    三条**必要条件**都过才放行：
-      ① 板块内 RS 不属后排 —— `gates/sector_rs.py`，deny 线 = 分位 0.40
-         （实测：板块内后 40% 组超额 −0.58%/−0.68%，前 60% 非负）
-      ② 威科夫不是派发 —— distribution 单维 −15.30%/胜率 0%（所有背景全负）
+    两条**必要条件**都过才放行：
+      ① 威科夫不是派发 —— distribution 单维 −15.30%/胜率 0%（所有背景全负）
          ⚑ 过渡（transition）= unknown ⇒ **中性放行**（老罗 2026-12-01 20:12
          「过渡就是 unknown，判断不清楚就走均线系统」），判定权交给均线闸
-      ③ 均线生命周期 —— `gates/ma_lifecycle.py`，P1（均线上+多头排列）/
+      ② 均线生命周期 —— `gates/ma_lifecycle.py`，P1（均线上+多头排列）/
          P2（均线上、非多头排列）两档放行；P3/P4 否决；样本不足 ⇒ unknown
+         ⚑ 短多 `ma_bull_align` 豁免此闸（老罗 2026-12-04）；威科夫派发不豁免
+    ⚑ **板块 RS 已于 2026-12-04 降级为排序参考、不作硬闸**（老罗定）：
+       `gates/sector_rs.py` 的 verdict 只进「板块内 RS 排位」卡片做排序，
+       deny（后排）不再否决开仓、不再清推荐档。实测依据（后 40% 组超额
+       −0.58%/−0.68%）仍成立，但定位从「必要条件」改为「排序信号」。
+       判定时 `judge(..., rs_hard=False)`，与扫描层 scr_sweep 同口径。
     筹码只作附注，**不参与判定**（吸筹 −0.08%、锁仓 +0.82%、拉升 −1.72% 皆噪音或反向）。
 
     `unknown` 一律「不否决、也不放行」：明写未验证，不假装通过。
@@ -1830,7 +1836,9 @@ def build_entry_gate(a, n):
     #   旧版这里是复制粘贴的「同一判据」，改闸门时必漏（过渡放行/P2 档就是这样漏的）。
     try:
         from gates.entry_gate import judge as _judge
-        g = _judge(rs, wy, _life)
+        # ⚑ 老罗 2026-12-04：RS 全局降为排序参考、不作硬闸 ⇒ 报告层也传 rs_hard=False，
+        #   与扫描层同口径。RS 后排只在「板块内 RS 排位」卡片里标注，不再否决开仓。
+        g = _judge(rs, wy, _life, rs_hard=False)
     except Exception:                            # noqa: BLE001
         g = {"verdict": "unknown", "fails": [], "oks": [],
              "unk": ["开仓闸门判定异常（gates.entry_gate 不可用）"],
@@ -1876,9 +1884,9 @@ def _rs_weak_rel():
 
 
 def build_sector_rs(a, n):
-    """板块内 RS 排位卡（老罗 2026-11-25：RS 排前列是选股必要条件）。"""
+    """板块内 RS 排位卡（老罗 2026-12-04：RS 降为排序参考、不作硬闸）。"""
     r = a.get("sector_rs")
-    head = "<h3>板块内 RS 排位（必要条件闸门 · <code>gates/sector_rs.py</code>）</h3>"
+    head = "<h3>板块内 RS 排位（排序参考 · <code>gates/sector_rs.py</code>）</h3>"
     if not isinstance(r, dict):
         return ("<div class='card'>" + head +
                 "<p class='note'>本次未算板块 RS（旧 analysis.json 无该键）。"
@@ -1926,7 +1934,9 @@ def build_sector_rs(a, n):
         "<p class='note'><b>判据来源</b>：57 板块 807 只 / 296 交易日 / 每 5 日截面，"
         "超额 = 前向收益 − 同日同板块截面均值。趋势票池内 RS 后 20% 组 −0.58%/−0.68%、"
         "20~40% 组 −0.19%/−0.18%；前 20% 组 +0.10%/−0.04% ≈ 0 ⇒ "
-        "<b>前排没有正 alpha，只能用来剔除后排</b>（必要条件、不是加分项）。"
+        "<b>前排没有正 alpha，后排要回避</b>。⚑ 老罗 2026-12-04 定：RS 从「必要条件闸门」"
+        "降为<b>排序参考</b>——后排仅在本卡标注、不再否决开仓或撤推荐档；"
+        "选股时按 RS 档位排序（龙头 > 前列 > 中位），不做一票否决。"
         "脚本 <code>research/bt_sector_rs_2026-11-25.py</code>。</p>")
     parts.append(
         "<p class='note'>⚑ 板块整体崩（相对市场 &lt; %.0fpt）时内部排名无意义 ⇒ 判 unknown，"
@@ -2502,7 +2512,7 @@ def render(a, n, tmpl_path=DEFAULT_TMPL, vp_from=None, vp_to=None):
         "BEST_TITLE": esc(best_title),
         "BEST_KPIS": best_kpis,
         "BEST_NOTE": best_note,
-        # ★ 开仓闸门（老罗 2026-11-25：筹码退出闸门，换成「板块 RS + 威科夫」必要条件）
+        # ★ 开仓闸门（老罗 2026-12-04：RS 降排序参考，硬闸=威科夫+双均线）
         "ENTRY_GATE": build_entry_gate(a, n) + build_breakout_hold_gate(a, n),
         "BASIS_DATE": esc(m["basis_date"]),
         "MODE_ROWS": build_mode_rows(a),
@@ -2514,7 +2524,7 @@ def render(a, n, tmpl_path=DEFAULT_TMPL, vp_from=None, vp_to=None):
         # ⚑ 2026-11-25 老罗定：筹码面章节整章移除（「有了组合观点之后」），
         #   股性活跃度是另一维、保留独立成块。
         "ACTIVITY_BLOCK": build_activity(a, n),
-        # ★ 板块内 RS 排位（必要条件闸门）——紧跟首屏闸门，先给「选谁」的依据
+        # ★ 板块内 RS 排位（排序参考，非闸门）——紧跟首屏闸门，给「先选谁」的依据
         "SECTOR_RS_BLOCK": build_sector_rs(a, n),
         # ★ 威科夫阶段 × 筹码组合观点（融合成一章，老罗 2026-11-25）
         "WY_COMBO_BLOCK": build_wy_combo(a, n),

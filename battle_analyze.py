@@ -2010,10 +2010,12 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
         # 清掉已写的「仓位口径不一致」提示（已不交易，提示无意义）
         notes_all = [x for x in notes_all if "仓位口径不一致" not in x]
     out["sector_risk"] = _sector
-    # ★ 板块内 RS 排位 —— 老罗 2026-11-25 定：「RS 需要在同板块/概念排前列，是选股必要条件，
-    #   后排杂毛不做」。实测依据见 gates/sector_rs.py docstring（57 板块 807 只 / 296 交易日）：
-    #   板块内后 40% 组超额 −0.58%/−0.68%（趋势票池内）⇒ 后排硬否决；前排无正 alpha ⇒ 只放行不加分。
-    #   与虎口夺食同一范式：deny ⇒ 撤 odds_recommend（不删买价分层表，只撤「推荐」）。
+    # ★ 板块内 RS 排位 —— 老罗 2026-12-04 改口径：RS 从「选股必要条件」降为**排序参考**，
+    #   deny（后排）不再撤 odds_recommend，只标 note + rs_back_row=True，交给排序器排先后。
+    #   实测依据见 gates/sector_rs.py docstring（57 板块 807 只 / 296 交易日）：
+    #   板块内后 40% 组超额 −0.58%/−0.68%（趋势票池内）⇒ 后排确实要回避，
+    #   但方式是「排序靠后」而非「一票否决」（前排无正 alpha，RS 不配当硬闸）。
+    #   ⚑ 硬闸现为威科夫 + 双均线；「虎口夺食」（板块龙头退潮） veto 另算、仍有效。
     try:
         from gates.sector_rs import assess as _rs_assess
         out["sector_rs"] = _rs_assess(
@@ -2028,17 +2030,20 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
             "reasons": ["RS 计算失败，不因此否决（与算不出的数据同纪律）"],
             "is_gate": True,
         }
-    _rs_block = (out["sector_rs"].get("verdict") == "deny")
-    if _rs_block:
+    # ★ 老罗 2026-12-04：RS 从「必要条件闸门」降为**排序参考**，不再撤推荐档。
+    #   原行为：verdict==deny ⇒ rec/rec_up 置空（一票否决）；
+    #   新行为：只写 note 标注「板块内 RS 后排·排序靠后」，推荐档保留，
+    #   由排序器（gen_pass_list.rs_tier_of）按 RS 档位决定先后，而非否决。
+    #   ⚑ 威科夫派发、均线 P3/P4 仍是硬闸，不受本改动影响。
+    _rs_back = (out["sector_rs"].get("verdict") == "deny")
+    if _rs_back:
+        _rs = out["sector_rs"]
         if rec is not None or rec_up is not None:
-            notes_all.append("⛔ 板块内 RS 后排（必要条件不满足）⇒ 不做，odds_recommend 已置空")
-        out.setdefault("odds_recommend_pre_gate", rec)
-        out.setdefault("rec_up_pre_gate", rec_up)
-        rec = None
-        rec_up = None
-        out["odds_recommend"] = None
-        out["rec_up"] = None
-        notes_all = [x for x in notes_all if "仓位口径不一致" not in x]
+            notes_all.append(
+                "⚠ 板块内 RS 后排（%s 第 %s/%s 名）——排序参考、不作硬闸："
+                "仍在候选内但排位靠后，是否开仓由威科夫+双均线硬闸与盘中扳机定"
+                % (_rs.get("sector") or "板块", _rs.get("rank"), _rs.get("n_ranked")))
+        out["rs_back_row"] = True
     # ★ 2026-10-14 筹码面（scr_chip.py）：SCR 集中度 / 底部锁仓 / 主力成本。
     #   老罗要求「完整报告必须带筹码面结论、且放最前」⇒ 在引擎层就落地，报告只负责渲染。
     #   ⚠ 只支持 A 股（东财换手率口径）；美股与 --no-scr 一律记 None，报告层据此出占位说明。

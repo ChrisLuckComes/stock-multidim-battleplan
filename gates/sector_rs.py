@@ -50,9 +50,14 @@ RS 分桶的超额符号与上表一致（都是后 20% 最差）⇒ RS 的负�
 
 ## 定位
 
-**硬闸门（标的级）**：`verdict == "deny"` 时由 battle_analyze 清掉 odds_recommend
-（与虎口夺食 sector_risk 同一范式：不删买价，只撤「推荐」）。不改 rule123 的 mode，
-不改任何买区/止损/仓位阈值。
+**排序参考（标的级）**：老罗 2026-12-04 定，RS 从「硬闸门」降为排序信号。
+`verdict == "deny"`（后排）**不再**由 battle_analyze 清掉 odds_recommend；
+只写 note + `rs_back_row=True`，由排序器 `gen_pass_list.rs_tier_of()` 按
+RS 档位（龙头 > 前列 > 中位 > 后排）排先后，不做一票否决。
+⚑ `gate_block()` 保留供旧调用/回测比较，但生产链（battle_analyze / report_render /
+scr_sweep）已一律 `rs_hard=False`，不得再拿 deny 当否决依据。
+硬闸现为威科夫派发 + 双均线 P3/P4；「虎口夺食」sector_risk 是另一条独立 veto、仍有效。
+不改 rule123 的 mode，不改任何买区/止损/仓位阈值。
 
 跑法：`python gates/sector_rs.py 688018` / `python gates/sector_rs.py --selftest`
 """

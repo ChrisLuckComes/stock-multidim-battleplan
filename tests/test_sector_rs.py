@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
-"""板块内 RS 必要条件闸门（老罗 2026-11-25）验收测试。
+"""板块内 RS 验收测试（老罗 2026-11-25 建，2026-12-04 改口径）。
 
-四条必须守住的性质：
-  ① 后排（板块内后 40%）⇒ deny，且**真的**把 odds_recommend 撤掉（不是只写个字段）；
-  ② 前排 ⇒ 只「放行」不加分：不许出现「可开新仓」这种由 RS 给出的方向；
-  ③ unknown（未覆盖/样本不足/数据滞后/板块崩了/美股）⇒ 不否决也不放行；
-  ④ 筹码退出闸门：模板里不再有筹码章节与形态质量章节，首屏闸门改由 RS + 威科夫决定。
+⚑ 2026-12-04 老罗定：RS 从「必要条件硬闸」降为**排序参考**。
+现在必须守住的性质：
+  ① verdict 本身照算：后排 ⇒ deny、前排 ⇒ pass、算不出 ⇒ unknown（分档供排序器用）；
+  ② **deny 不再撤推荐档**：battle_analyze 只标 note + rs_back_row=True；
+  ③ 报告闸门 `build_entry_gate` 传 rs_hard=False ⇒ RS 后排/未验证都不否决；
+  ④ 硬闸现为威科夫派发 + 双均线 P3/P4，虎口夺食 sector_risk 仍是独立 veto；
+  ⑤ 筹码退出闸门：模板里不再有筹码章节与形态质量章节。
 """
 from __future__ import annotations
 
@@ -157,13 +159,31 @@ def test_template_has_new_gate_and_fused_chapter():
     assert "{{WYCKOFF_BLOCK}}" not in t, "威科夫必须并入融合章节，不能单独占位"
 
 
-def test_entry_gate_fails_on_back_row():
+def test_entry_gate_back_row_is_sort_only_not_gate():
+    """老罗 2026-12-04：RS 降为排序参考 ⇒ RS 后排不再否决开仓闸门。"""
     a = {"sector_rs": {"verdict": "deny", "sector": "AI硬件·CPO光模块", "rank": 7,
                        "n_ranked": 7, "pct": 0.0},
          "wyckoff": {"stage": "markup", "stage_cn": "上涨"}}
     html = RR.build_entry_gate(a, {})
-    assert "g-no" in html and "后排" in html
+    assert "g-ok" in html, "RS 后排不得再否决（排名只在排序器体现）"
+    assert "g-no" not in html
     assert "筹码" not in html, "首屏闸门不得再出现筹码入口"
+
+
+def test_rs_soft_caliber_all_three_layers():
+    """老罗 2026-12-04：RS 降排序参考 ⇒ 生产链三层都不得拿 deny 否决。"""
+    from gates import entry_gate as EG
+    rs_deny = {"verdict": "deny", "sector": "x", "rank": 9, "n_ranked": 10}
+    wy_up = {"stage": "markup", "stage_cn": "上涨"}
+    # ① 闸门口径：rs_hard=False 时 RS 后排不进 fails、只进 soft
+    g = EG.judge(rs_deny, wy_up, rs_hard=False)
+    assert g["verdict"] == "pass" and g["fails"] == []
+    assert any("软约束" in x for x in g["soft"])
+    # ② 排序档位照常可用（RS 的后排信息仍在，供 gen_pass_list 排序）
+    from screener.gen_pass_list import rs_tier_of
+    tier, _ = rs_tier_of({"sector_rs_brief": {"tier": "back", "verdict": "deny"}})
+    assert tier == 0, "后排必须给出最低排序档，供排序器沉底"
+    # ③ 报告闸门不出现「否决」样式（见 test_entry_gate_back_row_is_sort_only_not_gate）
 
 
 def test_entry_gate_fails_on_distribution():
@@ -174,12 +194,13 @@ def test_entry_gate_fails_on_distribution():
     assert "g-no" in html and "派发" in html
 
 
-def test_entry_gate_warns_on_unknown():
+def test_entry_gate_rs_unknown_not_blocking():
+    """老罗 2026-12-04：RS 未验证也降为软标注，不再阻塞闸门。"""
     a = {"sector_rs": {"verdict": "unknown", "action_cn": "未定位"},
          "wyckoff": {"stage": "transition", "stage_cn": "过渡"}}
     html = RR.build_entry_gate(a, {})
-    assert "g-warn" in html
-    assert "未验证" in html
+    assert "g-ok" in html, "RS 未验证不得阻塞（威科夫过渡中性放行）"
+    assert "g-warn" not in html
 
 
 def test_entry_gate_transition_is_neutral_not_blocking():
@@ -243,7 +264,8 @@ def test_wy_combo_fuses_two_chapters():
 
 
 # ── 端到端：601208 后排 ⇒ 撤推荐，但闸门前原值留档 ─────────────────────────
-def test_sector_rs_gate_clears_recommend():
+def test_sector_rs_back_row_keeps_recommend():
+    """老罗 2026-12-04：RS 降排序参考 ⇒ 后排票不再撤推荐档，只标 note。"""
     snap = os.path.join(ROOT, "data", "tdx", "601208.json")
     if not os.path.exists(snap):
         pytest.skip("缺少 data/tdx/601208.json 快照")
@@ -253,10 +275,9 @@ def test_sector_rs_gate_clears_recommend():
     rs = res.get("sector_rs") or {}
     if rs.get("verdict") != "deny":
         pytest.skip("601208 当前不在后排（映射表/行情变化），端到端前提不成立")
-    assert res["odds_recommend"] is None, "后排票必须撤掉推荐档"
-    assert res.get("odds_recommend_pre_gate") is not None, "闸门前原值必须留档"
+    assert res.get("rs_back_row") is True, "后排必须打标（供排序器用）"
     assert any("RS 后排" in x for x in (res["meta"].get("fetch_notes") or [])), \
-        "必须留痕说明为什么撤"
+        "必须留痕：排序靠后、非否决"
 
 
 def test_theme_prefers_concept_map_over_industry():

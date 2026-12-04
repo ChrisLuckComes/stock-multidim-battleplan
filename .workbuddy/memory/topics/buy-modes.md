@@ -40,10 +40,15 @@
   ①「跌破又收回」= 昨 P3/P4（价在 MA50 下）→ 今收回；②「刚好站上」= 昨 P3 → 今站上。
   **连续在档不算，只报第一天**（`ma_lifecycle.just_entered()`；昨日 bars[:-1] 重算，今日大阳不混进昨日）。
 - **闸门（老罗 2026-12-04 重定）= 两条硬闸**：① 威科夫不是派发 ② 双均线 P1/P2。
-  **板块 RS 降级为软标注、不否决**（`entry_gate.judge(rs_hard=False)`）。短多 `ma_bull_align` **豁免双均线闸**
+  **板块 RS 全局降为排序参考、不否决**（`entry_gate.judge(rs_hard=False)`）。短多 `ma_bull_align` **豁免双均线闸**
   （`mode="ma_bull_align"` ⇒ life_exempt），但**不豁免威科夫派发**。
-  ⚑ 覆盖旧规则「短多不豁免」（ma-lifecycle.md §2026-12-01）与「RS 是硬闸」——仅扫描层新口径生效，
-  默认参数 `rs_hard=True` 保持旧调用/单票报告/单测不变（向后兼容）。
+  ⚑ 覆盖旧规则「短多不豁免」（ma-lifecycle.md §2026-12-01）与「RS 是硬闸」。
+  ⚑ **RS 降级三层同口径（12-04 老罗再确认「排序就行了」）**：扫描层 `scr_sweep`、
+  单票报告 `report_render.build_entry_gate`（传 `rs_hard=False`）、
+  `battle_analyze`（RS deny 不再清 odds_recommend，只标 note + `rs_back_row`）。
+  RS 后排交给 `gen_pass_list.rs_tier_of()` 排序（龙头>前列>中位>后排），不一票否决。
+  虎口夺食 `sector_risk=avoid` 是另一条独立 veto、仍有效。
+  `judge()` 默认 `rs_hard=True` 只为旧单测/回测兼容，生产链一律显式 False。
 - 落点：`gates/ma_lifecycle.py::just_entered()` → `scr_sweep._life_of()` 复用同一份 640 根日线
   （**零额外取数**）→ `annotate_gate` 把 `ma_entry` 提升行首层 → MD/HTML 报告「均线首入」列 →
   CLI `python screener/scr_sweep.py --lifecycle-entry` 只输出首入且过闸的票。

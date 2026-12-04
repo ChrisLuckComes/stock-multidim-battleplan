@@ -603,12 +603,10 @@ class TestAnalyzeOffline(unittest.TestCase):
         self.assertAlmostEqual(prim[52.24]["r1"], 2.06, places=2)
         self.assertAlmostEqual(prim[52.68]["r1"], 1.42, places=2)
         # A 股推荐档必须高于硬止损、不高于买区上沿
-        # ⚑ 2026-11-25：板块内 RS 必要条件闸门会把后排票的 odds_recommend 置空
-        #   （601208 在「半导体·设备与材料」42 只里第 38 名、20 日 -23.4% ⇒ 后排）。
-        #   本用例验证的是**赔率链本身**，故读闸门前原值；闸门结论由
-        #   test_sector_rs_gate_clears_recommend 单独验证。
-        self.assertIsNone(res["odds_recommend"], "后排票应被 RS 闸门撤推荐")
-        rec = res.get("odds_recommend_pre_gate")
+        # ⚑ 2026-12-04：RS 降为排序参考、不再撤推荐档 ⇒ 直接读 odds_recommend。
+        #   （旧口径下 601208 是后排、推荐档被清，只能读 odds_recommend_pre_gate；
+        #     新口径下推荐档保留、只标 rs_back_row，排序交给 rs_tier_of。）
+        rec = res.get("odds_recommend")
         self.assertIsNotNone(rec)
         self.assertGreater(rec["entry"], z["hard_stop"])
         self.assertLessEqual(rec["entry"], z["primary_hi"])
