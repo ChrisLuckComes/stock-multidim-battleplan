@@ -1332,7 +1332,9 @@ def build_wyckoff(a, n):
         parts.append("<p class='note'>阶段字段 <code>is_annotation_only</code> 只说明分类器"
                      "本身不是闸，不能读成整套美股威科夫只是标注。"
                      "美股新多已实际消费此阶段为必要条件："
-                     "有效吸筹/上涨仅通过本条件；派发禁开；过渡/下跌/缺数据未验证，不出新多执行单。"
+                     "有效吸筹/上涨仅通过本条件；派发禁开（唯一否决）；"
+                     "过渡/下跌 = 不知道 ⇒ 中性放行、判定交给双均线闸（P3/P4 照否）；"
+                     "缺数据/样本不足未验证，不出新多执行单。"
                      "仍须 VCP/结构、量价、赔率与原风控通过；不改止损，不是必买/必卖或做空信号。"
                      "本接线不代表完成了美股收益回测验证。</p>")
     else:
@@ -1809,8 +1811,10 @@ def build_entry_gate(a, n):
     from gates.us_wyckoff import from_analysis as _us_wy_gate
     _wg = _us_wy_gate(a)
     if _wg is not None:
-        _out = "<b>美股威科夫必要条件 [%s]</b>：%s" % (
-            esc(_wg["verdict"]), esc(_wg["reason_cn"]))
+        _vt = esc(_wg["verdict"])
+        if _wg.get("wy_neutral"):
+            _vt += "（过渡=不知道·中性放行，判定交双均线闸）"
+        _out = "<b>美股威科夫必要条件 [%s]</b>：%s" % (_vt, esc(_wg["reason_cn"]))
         # ③ 均线生命周期（美股同样走 plan_entry ⇒ plan.ma_lifecycle 可用）
         _lf = (a.get("plan") or {}).get("ma_lifecycle")
         if isinstance(_lf, dict) and _lf.get("enabled") is not False:

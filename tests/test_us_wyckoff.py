@@ -17,14 +17,25 @@ def wy(stage, ok=True):
 
 @pytest.mark.parametrize("stage,verdict", [
     ("accumulation", "pass"), ("markup", "pass"),
-    ("distribution", "deny"), ("markdown", "unknown"),
-    ("transition", "unknown"), ("unknown", "unknown")])
+    ("distribution", "deny"),
+    # 老罗 2026-12-07：过渡/下跌 = 不知道 = 中性放行，判定交双均线闸
+    ("markdown", "pass"), ("transition", "pass"),
+    ("unknown", "unknown")])
 def test_truth_table(stage, verdict):
     gate = W.judge(wy(stage))
     assert gate["verdict"] == verdict
     assert gate["allow_new_long"] == (verdict == "pass")
     assert gate["evidence"]["why"] == "test evidence"
     assert not gate["is_short_signal"]
+
+
+@pytest.mark.parametrize("stage", ["transition", "markdown"])
+def test_neutral_stage_is_pass_but_marked(stage):
+    """过渡/下跌中性放行 ≠ 无条件可买：必须打标且写明判定权交给双均线闸。"""
+    gate = W.judge(wy(stage))
+    assert gate["verdict"] == "pass" and gate["allow_new_long"] is True
+    assert gate["wy_neutral"] is True
+    assert "双均线" in gate["reason_cn"]
 
 
 @pytest.mark.parametrize("value", [None, {}, wy("markup", False),
@@ -43,7 +54,7 @@ def analysis(stage):
                      "buy_zone": {"hard_stop": 93}}, "verdict_source": []}
 
 
-@pytest.mark.parametrize("stage", ["distribution", "transition", "markdown", "unknown"])
+@pytest.mark.parametrize("stage", ["distribution", "unknown"])
 def test_main_and_consumers_cannot_resurrect_denied_levels(stage):
     import open_playbook as OP
     import report_render as RR
@@ -67,6 +78,23 @@ def test_main_and_consumers_cannot_resurrect_denied_levels(stage):
     # Even an old/pre-gate JSON cannot resurrect odds_top or notes.
     assert OP.from_analysis(original, override) is None
     assert RR.pick_rec(original) is None
+
+
+@pytest.mark.parametrize("stage", ["transition", "markdown"])
+def test_neutral_stage_keeps_recommendation(stage):
+    """过渡/下跌中性放行：不得再清推荐档，报告须显式标「中性放行·交双均线闸」。"""
+    a = analysis(stage)
+    notes = []
+    W.apply_to_analysis(a, notes)
+    assert a["wyckoff_gate"]["verdict"] == "pass"
+    assert a["wyckoff_gate"]["allow_new_long"] is True
+    # 威科夫这一条不再拆执行通道；买不买由结构/双均线闸另判
+    assert a["odds_recommend"]["entry"] == 95
+    assert a["plan"]["recommend"] is True
+    assert notes == [] and a["verdict_source"] == []
+    import report_render as RR
+    html = RR.build_entry_gate(a, {})
+    assert "中性放行" in html and "双均线" in html
 
 
 def test_valid_vcp_untouched_and_cn_unchanged():
@@ -146,7 +174,7 @@ def test_battle_analyze_real_call_chain(tmp_path, monkeypatch):
         "entry": 35, "stop": 33, "risk": 2, "risk_atr": 1, "r1": 2, "r1_basis": "t1"})
     monkeypatch.setattr(sector_rs, "assess", lambda *a, **k: {"verdict": "unknown"})
     monkeypatch.setattr(sector_check, "sector_risk_of", lambda *a, **k: {"risk": "unknown"})
-    for stage, expected in [("distribution", "deny"), ("markup", "pass"), ("transition", "unknown")]:
+    for stage, expected in [("distribution", "deny"), ("markup", "pass"), ("transition", "pass")]:
         monkeypatch.setattr(S, "stage_of", lambda *a, _stage=stage, **k: wy(_stage))
         out = BA.analyze("TGTX", data_file=str(snap), intraday=False,
                          strength_gate=False, enrich=False, auto_peers=False)

@@ -1,11 +1,17 @@
 # -*- coding: utf-8 -*-
 """US new-long necessary condition; no CN sector-RS or chip policy imported.
 
-Stage classification remains an annotation. This consumer enforces the existing
-Wyckoff stage policy: accumulation/markup verified, distribution denied,
-transition/markdown/missing data unverified (no executable new-long permission).
+Stage classification remains an annotation. This consumer enforces the Wyckoff
+stage policy (老罗 2026-12-07 对齐 A 股 gates/entry_gate.WY_NEUTRAL 口径):
+  - accumulation/markup verified        ⇒ pass（必要条件通过）
+  - distribution                        ⇒ deny（唯一否决阶段，禁开新多）
+  - transition/markdown                 ⇒ **中性放行**（= 不知道，判定权交给双均线闸）
+  - missing / failed / insufficient     ⇒ unknown（算不出的数据不用于放行也不用于否决）
 This is not a short signal or a position-exit rule. CN backtest returns are not
 claimed as US evidence. Price/stop/RR and VCP detection are left unchanged.
+
+⚑ 中性放行只放行「威科夫这一条必要条件」，不等于可买：双均线闸
+  （apply_lifecycle_to_session / plan.ma_lifecycle）仍独立生效，P3/P4 照否。
 """
 from __future__ import annotations
 
@@ -16,8 +22,9 @@ PROFILE_NOTE = (
     "阶段标签仍是位置标注：is_annotation_only 只描述分类器，"
     "不能读成整套美股威科夫只是标注、没有闸。"
     "新多必要条件由独立闸 wyckoff_gate 生效："
-    "有效吸筹/上涨仅通过本条件；派发禁开；"
-    "过渡/下跌/缺失/失败/样本不足未验证，不出可执行新多。"
+    "有效吸筹/上涨仅通过本条件；派发禁开（唯一否决）；"
+    "过渡/下跌 = 不知道 ⇒ 中性放行，判定权交给双均线闸（P3/P4 照否）；"
+    "缺失/失败/样本不足未验证，不出可执行新多。"
     "不改 VCP、目标与止损算法，不是做空或清仓信号，"
     "也不移植 A 股板块 RS 或筹码规则。"
 )
@@ -38,11 +45,18 @@ def us_profile_footer(gate):
     return "阶段画像只是标注；美股新多闸缺失时不得读成整套威科夫都只是标注。"
 
 
+#: 与 A 股 gates/entry_gate.WY_NEUTRAL 同口径（老罗 2026-12-07 拍板）：
+#: 过渡/下跌 = 不知道 ⇒ 中性放行，判定权交给双均线闸。
+#: 唯一否决阶段仍是派发；未知/缺失/失败/样本不足仍是 unknown（不放行也不否决）。
+WY_NEUTRAL = ("transition", "markdown")
+
+
 def judge(wy=None):
     wy = wy if isinstance(wy, dict) else {}
     metrics = wy.get("metrics") if isinstance(wy.get("metrics"), dict) else {}
     verified = metrics.get("ok") is True and wy.get("computable") is not False
     stage = wy.get("stage") or "unknown"
+    wy_neutral = stage in WY_NEUTRAL
     if not verified:
         verdict = "unknown"
         reason = "威科夫未验证：%s；不出可执行新多单" % (wy.get("why") or "缺少有效日线阶段")
@@ -52,11 +66,18 @@ def judge(wy=None):
     elif stage in ("accumulation", "markup"):
         verdict = "pass"
         reason = "威科夫%s：必要条件通过，仍须结构、量价、赔率及风控通过" % (wy.get("stage_cn") or stage)
+    elif wy_neutral:
+        # ⚑ 老罗 2026-12-07「过渡就是不知道，就走双均线」——对齐 A 股中性放行。
+        #   威科夫这一条不否决，判定权交给双均线闸（P3/P4 照否、样本不足不误杀）。
+        verdict = "pass"
+        reason = ("威科夫%s：方向未验证（不表态·中性放行，判定交给双均线闸；"
+                  "P3/P4 照否）" % (wy.get("stage_cn") or stage))
     else:
         verdict = "unknown"
-        reason = "威科夫%s：方向未验证，不出可执行新多单" % (wy.get("stage_cn") or stage)
+        reason = "威科夫%s：未验证，不出可执行新多单" % (wy.get("stage_cn") or stage)
     return {"verdict": verdict, "allow_new_long": verdict == "pass",
-            "reason_cn": reason, "wy_stage": stage, "as_of": wy.get("as_of"),
+            "reason_cn": reason, "wy_stage": stage, "wy_neutral": wy_neutral,
+            "as_of": wy.get("as_of"),
             "evidence": {"why": wy.get("why"), "anchors": wy.get("anchors") or []},
             "is_gate": True, "is_short_signal": False}
 
