@@ -3,6 +3,20 @@
   "_note": "pool = 交易候选；sentiment = 只读情绪温度计，不参与买卖信号，不入池。 ｜ 账户资金口径已统一到 .env / account_config.py（2026-09-21）：A股 总上限 100000 = 主力 50000 + 后备 50000；美股 US_ACCOUNT。本文件不再存 account —— 改口径请改 .env，别改这里。",
   "pool": [
     {
+      "code": "588170",
+      "name": "科创半导体材料设备ETF",
+      "prefix": "sh",
+      "theme": "科创半导体材料设备ETF·跟踪950125·30只样本(剔除设计制造)·12-04定性为股票ETF·T+1·不可做变相T+0对冲",
+      "pos": {
+        "qty": 12300,
+        "cost": 0.813,
+        "stop": null,
+        "date": null,
+        "note": "2026-12-09 老罗报持仓：成本0.813、12300份(约1万元)。ETF底仓，止损价与建仓日期老罗未给，暂不编造。资料库record_id=mQVlPEfc5P1CjWjQWtcftv，双写同步完成。"
+      },
+      "flag": "【持仓·ETF底仓】12300份@0.813；T+1股票ETF；止损未给"
+    },
+    {
       "code": "300604",
       "name": "长川科技",
       "prefix": "sz",
