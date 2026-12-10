@@ -126,7 +126,9 @@ def find_2b_bottom(bars, break_eps=BREAK_EPS, recover_eps=RECOVER_EPS,
         sl_i = min(range(i, m + 1), key=lambda x: bars[x]["l"])
         seg_low = bars[sl_i]["l"]
         after = min(bars[x]["l"] for x in range(m + 1, n)) if m + 1 < n else None
-        broken_again = after is not None and after < seg_low * (1 - break_eps)
+        after_cmin = min(bars[x]["c"] for x in range(m + 1, n)) if m + 1 < n else None
+        lost_ref = after_cmin is not None and after_cmin < P * (1 - recover_eps)
+        broken_again = (after is not None and after < seg_low * (1 - break_eps)) or lost_ref
         hits.append({
             "ref_low": _r(P), "ref_low_d": _day(bars, pj),
             "new_low": _r(seg_low), "break_d": _day(bars, i), "new_low_d": _day(bars, sl_i),
@@ -134,7 +136,9 @@ def find_2b_bottom(bars, break_eps=BREAK_EPS, recover_eps=RECOVER_EPS,
             "bars_to_recover": m - sl_i,
             "days_ago": n - 1 - m,
             "valid": (not broken_again),
-            "invalid_by": _r(after) if broken_again else None,
+            "invalid_by": (_r(after_cmin) if lost_ref else _r(after)) if broken_again else None,
+            "invalid_why": ("收盘跌回前低 %.2f 下方" % _r(P)) if lost_ref else
+                           ("再创新低 %.2f" % _r(after) if broken_again else None),
         })
     if not hits:
         return {"hit": False, "valid": False, "note": "近 %d 根内无「破前低后收回」结构" % lookback}
@@ -177,7 +181,9 @@ def find_2b_top(bars, break_eps=BREAK_EPS, recover_eps=RECOVER_EPS,
         sh_i = max(range(i, m + 1), key=lambda x: bars[x]["h"])
         seg_high = bars[sh_i]["h"]
         after = max(bars[x]["h"] for x in range(m + 1, n)) if m + 1 < n else None
-        broken_again = after is not None and after > seg_high * (1 + break_eps)
+        after_cmax = max(bars[x]["c"] for x in range(m + 1, n)) if m + 1 < n else None
+        reclaimed = after_cmax is not None and after_cmax > P * (1 + recover_eps)
+        broken_again = (after is not None and after > seg_high * (1 + break_eps)) or reclaimed
         hits.append({
             "ref_high": _r(P), "ref_high_d": _day(bars, pj),
             "new_high": _r(seg_high), "break_d": _day(bars, i), "new_high_d": _day(bars, sh_i),
@@ -185,7 +191,9 @@ def find_2b_top(bars, break_eps=BREAK_EPS, recover_eps=RECOVER_EPS,
             "bars_to_fallback": m - sh_i,
             "days_ago": n - 1 - m,
             "valid": (not broken_again),
-            "invalid_by": _r(after) if broken_again else None,
+            "invalid_by": (_r(after_cmax) if reclaimed else _r(after)) if broken_again else None,
+            "invalid_why": ("收盘收复前高 %.2f 上方" % _r(P)) if reclaimed else
+                           ("再创新高 %.2f" % _r(after) if broken_again else None),
         })
     if not hits:
         return {"hit": False, "valid": False, "note": "近 %d 根内无「破前高后跌回」结构" % lookback}
@@ -345,7 +353,8 @@ def _fmt(code, r):
                  % (b["break_d"], b["ref_low"], b["ref_low_d"],
                     b.get("new_low_d") or b["break_d"], b["new_low"],
                     b["recover_d"], b["recover_close"], b["bars_to_recover"],
-                    "，至今未再破 ⇒ 有效" if b["valid"] else "，但已被 %.2f 破位证伪" % b["invalid_by"]))
+                    "，至今未再破 ⇒ 有效" if b["valid"]
+                    else "，但已%s ⇒ 证伪" % (b.get("invalid_why") or b["invalid_by"])))
     else:
         L.append("【2B 底部】未出现 —— %s" % b.get("note"))
     if t.get("hit"):
@@ -354,7 +363,7 @@ def _fmt(code, r):
                     t.get("new_high_d") or t["break_d"], t["new_high"],
                     t["fallback_d"], t["fallback_close"],
                     "，至今未收复 ⇒ 突破失败成立" if t["valid"]
-                    else "，但后续又创 %.2f 新高 ⇒ 失败被推翻" % t["invalid_by"]))
+                    else "，但后续%s ⇒ 失败被推翻" % (t.get("invalid_why") or t["invalid_by"])))
     else:
         L.append("【2B 顶部】未出现 —— %s" % t.get("note"))
     if r123.get("computable"):
