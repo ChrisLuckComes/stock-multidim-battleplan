@@ -309,16 +309,44 @@ def rule123(bars, k=PIVOT_K):
 
 # ─────────────────────────── 汇总 ───────────────────────────
 
+def standard_entry(b, t, r123):
+    """原图口径的标准买点：形态触发那根 K 线的收盘价。
+
+    - 2B 底部图：红点「重新收复支撑」= recover_close（recover_d）
+    - 123 法则图：橙色③「突破反弹高点」= step3_close（step3_d）
+    - 2B 顶部是「突破失败」= 离场信号，不是买点，不进候选。
+    - 只有 valid 的形态才算；2B 底被证伪 / 123 未走完第③步都不给。
+    - 多个有效形态并存时，primary 取触发日最近者；all 列出全部候选供对照。
+    ⚑ 这是「图上标准买点」，不是可执行下单价：不含止损/目标/仓位，
+      也不过双均线闸 + 威科夫 + 板块 D0（标注层边界不变）。
+    """
+    cands = []
+    if b.get("hit") and b.get("valid") and b.get("recover_d"):
+        cands.append({"day": b["recover_d"], "price": _r(b["recover_close"]),
+                      "source": "2B底·重新收复支撑"})
+    if r123.get("computable") and r123.get("step") == 3 and r123.get("valid") and r123.get("step3_d"):
+        cands.append({"day": r123["step3_d"], "price": _r(r123["step3_close"]),
+                      "source": "123·突破反弹高点"})
+    if not cands:
+        return {"hit": False, "price": None, "day": None, "source": None, "all": []}
+    cands.sort(key=lambda x: x["day"])
+    p = cands[-1]
+    return {"hit": True, "price": p["price"], "day": p["day"], "source": p["source"],
+            "all": cands}
+
+
 def analyze(bars):
     bars = _clean(bars)
     n = len(bars)
     if n < MIN_BARS:
         return {"computable": False, "reason": "样本不足 %d<%d" % (n, MIN_BARS), "bars": n}
+    b, t, r123 = find_2b_bottom(bars), find_2b_top(bars), rule123(bars)
     return {
         "computable": True, "bars": n, "as_of": bars[-1]["d"], "close": _r(bars[-1]["c"]),
-        "bottom_2b": find_2b_bottom(bars),
-        "top_2b": find_2b_top(bars),
-        "rule123": rule123(bars),
+        "bottom_2b": b,
+        "top_2b": t,
+        "rule123": r123,
+        "standard_entry": standard_entry(b, t, r123),
     }
 
 
@@ -381,6 +409,17 @@ def _fmt(code, r):
     else:
         L.append("【123 法则】不可计算：%s" % r123.get("reason"))
     L.append("")
+    se = r.get("standard_entry") or {}
+    if se.get("hit"):
+        L.append("【标准买点·原图口径】%s 收 %.2f（%s）"
+                 % (se["day"], se["price"], se["source"]))
+        if len(se.get("all") or []) > 1:
+            L.append("  并存候选：%s"
+                     % "；".join("%s %.2f(%s)" % (c["day"], c["price"], c["source"])
+                                 for c in se["all"]))
+    else:
+        L.append("【标准买点·原图口径】无有效底部形态 ⇒ 不给买点（2B顶是卖点不算）")
+    L.append("")
     L.append("标注层：只识别结构，不构成买卖结论；开仓仍认 双均线闸 + 威科夫 + 板块 D0。")
     return "\n".join(L)
 
@@ -416,7 +455,19 @@ def _selftest():
         bars3.append(mk("2026-01-%02d" % (7 + i), 96 - i, 97 - i, 93 - i, 94 - i))
     assert not find_2b_bottom(bars3)["hit"]
 
-    print("selftest ok: 2B bottom / 2B top / 假破不误判 三条通过")
+    # 标准买点：2B 底有效 ⇒ 取收复那根收盘；2B 顶不算买点
+    se = standard_entry(b, find_2b_top(bars), {"computable": False})
+    assert se["hit"] and abs(se["price"] - 101.0) < 1e-6 and se["day"] == "01-08", se
+    se2 = standard_entry({"hit": False}, t, {"computable": False})
+    assert not se2["hit"] and se2["price"] is None, se2
+    # 多形态并存取触发最近者
+    se3 = standard_entry(
+        {"hit": True, "valid": True, "recover_d": "2026-01-08", "recover_close": 101.0},
+        {}, {"computable": True, "step": 3, "valid": True,
+             "step3_d": "2026-01-10", "step3_close": 105.0})
+    assert se3["price"] == 105.0 and len(se3["all"]) == 2, se3
+
+    print("selftest ok: 2B bottom / 2B top / 假破不误判 / 标准买点 四条通过")
 
 
 def main():
