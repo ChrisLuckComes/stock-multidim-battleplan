@@ -1520,7 +1520,8 @@ def _refresh_bars_tencent(conn, codes, full=False, start=DEFAULT_START, end=None
         print("腾讯刷新拆分：轻量(只补增量) %d 只 / 全量 %d 只"
               % (len(light_codes), len(full_codes)), flush=True)
 
-    stats = {"ok": 0, "skip": 0, "refetch": 0, "light": len(light_codes)}
+    stats = {"ok": 0, "skip": 0, "refetch": 0, "no_tail": 0,
+             "light": len(light_codes)}
     if full_codes:
         s = _refresh_bars_tencent_full(conn, full_codes, start=start, end=end,
                                        verbose=verbose, progress=progress, workers=workers)
@@ -1533,12 +1534,14 @@ def _refresh_bars_tencent(conn, codes, full=False, start=DEFAULT_START, end=None
         stats["ok"] += s.get("ok", 0)
         stats["skip"] += s.get("skip", 0)
         stats["refetch"] += s.get("refetch", 0)
+        stats["no_tail"] += s.get("no_tail", 0)
     meta_set(conn, "bars_updated", _today_bj())
     if mark_source:
         meta_set(conn, "bars_source", "tencent")
     if verbose:
-        print("日线刷新完成(腾讯前复权)：轻量%d只 全量%d只 跳过%d只"
-              % (stats["light"], len(full_codes), stats["skip"]), flush=True)
+        print("日线刷新完成(腾讯前复权)：轻量%d只 全量%d只 跳过%d只 尾段缺失%d只"
+              % (stats["light"], len(full_codes), stats["skip"],
+                 stats["no_tail"]), flush=True)
     return dict(stats, source="tencent")
 
 
@@ -1612,15 +1615,22 @@ def _refresh_bars_tencent_light(conn, codes, start=DEFAULT_START, end=None,
          → 命中漂移则**就地降级全量重拉这 1 只**（不影响其他票）。
       ② 用分钟线合成「今日 1 根」补缺（日线源未含当日的情形）。
     耗时从全量 ~8min 降到 ~2min（仅增量），仍不被单源卡死。
+
+    ⚑ 老罗 2026-12-10：显式 --start（≠DEFAULT_START）时按指定日期作轻量窗口
+    起点，用于精确补齐中间缺失交易日；此前 --start 只作用于全量分支，
+    轻量模式写死今日−45 天，导致指定日期补数无效。
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
     end = end or _today_bj()
     today = end
-    tail_start = (datetime.date.fromisoformat(today)
-                  - datetime.timedelta(days=TAIL_CAL_DAYS)).isoformat()
+    if start and start != DEFAULT_START:
+        tail_start = start
+    else:
+        tail_start = (datetime.date.fromisoformat(today)
+                      - datetime.timedelta(days=TAIL_CAL_DAYS)).isoformat()
     t0 = time.time()
     nw = max(1, int(workers or 1))
-    ok = skip = refetch = 0
+    ok = skip = refetch = no_tail = 0
 
     def _fetch(item):
         code = item[0] if isinstance(item, tuple) else item
@@ -1676,16 +1686,20 @@ def _refresh_bars_tencent_light(conn, codes, start=DEFAULT_START, end=None,
             if md != today and tb:
                 save_bars(conn, code, [tb])
                 added = True
-            if not tail and not added:
-                # 尾段没拉到、今日 bar 也没补上：
-                #   · 今日 bar 本就在库（md==today）→ 数据已最新 → 记 ok（无操作）；
-                #   · 真缺今日 bar 又取不到 → 记 skip（网络全断，无法补齐）。
-                if max_date(conn, code) == today:
-                    ok += 1
-                else:
-                    skip += 1
-                conn.commit()
-                continue
+            if not tail:
+                # ⚑ 老罗 2026-12-10：尾段没拉到必须单独计数 —— 此前只要「今日 bar
+                # 合成成功」就记 ok，源端 501 限流时 2800 只票静默没补到指定日期，
+                # 日志却显示「5023 只成功」。指定日期补数场景尤其不能被这个数骗。
+                no_tail += 1
+                if not added:
+                    #   · 今日 bar 本就在库（md==today）→ 数据已最新 → 记 ok；
+                    #   · 真缺今日 bar 又取不到 → 记 skip（网络全断，无法补齐）。
+                    if max_date(conn, code) == today:
+                        ok += 1
+                    else:
+                        skip += 1
+                    conn.commit()
+                    continue
             ok += 1
             conn.commit()
         except Exception as e:  # noqa: BLE001
@@ -1693,9 +1707,10 @@ def _refresh_bars_tencent_light(conn, codes, start=DEFAULT_START, end=None,
             if verbose:
                 print("ERR %s %r" % (code, e))
     if verbose:
-        print("轻量增量完成(腾讯)：%d 只（含除权降级全量 %d）跳过%d  用时%.0fs"
-              % (ok, refetch, skip, time.time() - t0), flush=True)
-    return {"ok": ok, "skip": skip, "refetch": refetch, "source": "tencent"}
+        print("轻量增量完成(腾讯)：%d 只（含除权降级全量 %d）跳过%d  尾段缺失%d  用时%.0fs"
+              % (ok, refetch, skip, no_tail, time.time() - t0), flush=True)
+    return {"ok": ok, "skip": skip, "refetch": refetch,
+            "no_tail": no_tail, "source": "tencent"}
 
 
 def stat(conn):
