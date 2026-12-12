@@ -31,10 +31,15 @@
   · 方向：MA200/MA60 的 20 日斜率（%）；
   · 事件（近 60 日）：
       SOS  放量需求信号：chg≥5% 且量比≥1.6
-      JOC  跳过小溪：chg≥4% 且量比≥1.6 且创近 20 日新高
-      BC   抢购高潮：chg≥7% 且量比≥2.0（高位才有意义）
-      SOW  弱势信号：chg≤−4% 且量比≥1.4，或长上影≥4% 且量比≥1.5
+      JOC  跳过小溪：chg≥4% 且量比≥1.6 且创近 20 日新高；
+           另：chg≥7% 且量比≥2 但收盘站上已站住的区间高（见下）也标 JOC，不标 BC
+      BC   抢购高潮：chg≥7% 且量比≥2.0，且不是「收盘越过区间高」的突破
+      SOW  弱势信号：chg≤−4% 且量比≥1.4，或长上影≥4% 且量比≥1.5。
+           高潮/突破当日的上影不另记 SOW（同一根不能既是高潮又是其后的转弱）
       Spring 终极震仓：盘中破近 20 日低但收盘拉回（下影≥2%）
+  · 派发的「转弱」必须发生在抢购高潮之后，且是没守住高点：
+      高潮之前的旧 SOW 不算；其后又创出更高高点的 SOW 作废。
+      收盘仍在刚突破的区间高之上、且本就满足上涨段时，不因派发先判而盖过上涨。
 
 CLI:
   python gates/wyckoff_stage.py 688981 603236 688018 [--json]
@@ -67,6 +72,9 @@ PHASE_CN = {
 }
 MIN_BARS = 260          # 250 日区间 + 200 日均线至少要多一点历史
 EVENT_LOOKBACK = 60     # 事件扫描窗口
+RANGE_LOOKBACK = 20     # 与 JOC 同一窗口：近端交易区间
+RANGE_HIGH_MIN_AGE = 3  # 区间高至少已存在 3 根；昨高是趋势新高，不是已站住的上沿
+CLIMAX_CHG = 7.0        # 抢购高潮的涨幅线；前一日已到这条线时，本日不是区间突破
 
 DISCLAIMER = ("标注层：只描述位置与量价结构，不构成买卖结论；"
               "开仓/否决仍认现役闸门（板块D0 + 收盘站上MA20 + 放量确认 + session_decide）。"
@@ -122,6 +130,61 @@ def _range(bars, k, cur):
             "pos_pct": _r2(pos, 1)}
 
 
+def _bar_chg(bars, i):
+    if i <= 0:
+        return 0.0
+    prev_c = bars[i - 1]["c"]
+    if not prev_c:
+        return 0.0
+    return (bars[i]["c"] / prev_c - 1.0) * 100.0
+
+
+def _prior_range(bars, end, lookback=RANGE_LOOKBACK):
+    """end 不含当日。取近端最高价最后一次出现的位置，age = 距 end 的根数。"""
+    start = max(0, end - lookback)
+    seg = bars[start:end]
+    if not seg:
+        return None
+    hi = max(b["h"] for b in seg)
+    rel = max(i for i, b in enumerate(seg) if b["h"] == hi)
+    idx = start + rel
+    return {"hi": hi, "d": bars[idx]["d"], "age": end - idx}
+
+
+def _range_breakout_info(bars, i):
+    """收盘越过已站住的区间高，且前一日不是高潮阳 → 突破 / 跳过小溪，不是抢购高潮。
+
+    昨高（age < 3）是上升趋势里每天都在刷新的高点，大阳越过它仍是高潮。
+    前一日涨幅已经 ≥7% 时，本日是连续加速，仍算抢购高潮。
+    """
+    info = _prior_range(bars, i)
+    if info is None:
+        return None
+    prev_climax = i >= 2 and _bar_chg(bars, i - 1) >= CLIMAX_CHG
+    above = (bars[i]["c"] > info["hi"] and info["age"] >= RANGE_HIGH_MIN_AGE
+             and not prev_climax)
+    return {"hi": info["hi"], "d": info["d"], "age": info["age"], "above": above}
+
+
+def _evt(kind, cn, bar, i, val, vr, **extra):
+    row = {"type": kind, "cn": cn, "d": str(bar["d"])[5:], "date": str(bar["d"]),
+           "idx": i, "val": _r2(val), "vr": _r2(vr)}
+    row.update(extra)
+    return row
+
+
+def _mark_stale_sow(bars, events):
+    """SOW 之后又创出该段高点之上的新高 → 这条弱势已被后面的价格否定。"""
+    bcs = [e for e in events if e["type"] == "bc"]
+    for e in events:
+        if e["type"] != "sow":
+            continue
+        prior = [b for b in bcs if b["idx"] < e["idx"]]
+        start = prior[-1]["idx"] if prior else max(0, e["idx"] - EVENT_LOOKBACK)
+        peak = max(b["h"] for b in bars[start:e["idx"] + 1])
+        e["stale"] = any(b["h"] > peak for b in bars[e["idx"] + 1:])
+
+
 # ─────────────────────────── 指标与事件 ───────────────────────────
 
 def _events(bars, n):
@@ -138,39 +201,67 @@ def _events(bars, n):
         lo_sh = (min(b["o"], b["c"]) - b["l"]) / prev["c"] * 100
         hi20 = max(x["h"] for x in bars[max(0, i - 20):i])
         lo20 = min(x["l"] for x in bars[max(0, i - 20):i])
-        d = str(b["d"])[5:]
+        br = _range_breakout_info(bars, i)
 
-        if chg >= 7 and vr >= 2.0:
-            out.append({"type": "bc", "cn": "抢购高潮", "d": d,
-                        "val": _r2(chg), "vr": _r2(vr)})
+        climaxish = False
+        if chg >= CLIMAX_CHG and vr >= 2.0 and br and br["above"]:
+            out.append(_evt("joc", "跳过小溪", b, i, chg, vr,
+                            range_break=True, range_hi=_r2(br["hi"])))
+            climaxish = True
+        elif chg >= CLIMAX_CHG and vr >= 2.0:
+            out.append(_evt("bc", "抢购高潮", b, i, chg, vr, high=b["h"]))
+            climaxish = True
         elif chg >= 4 and vr >= 1.6 and b["c"] > hi20:
-            out.append({"type": "joc", "cn": "跳过小溪", "d": d,
-                        "val": _r2(chg), "vr": _r2(vr)})
+            out.append(_evt("joc", "跳过小溪", b, i, chg, vr))
         elif chg >= 5 and vr >= 1.6:
-            out.append({"type": "sos", "cn": "需求信号", "d": d,
-                        "val": _r2(chg), "vr": _r2(vr)})
+            out.append(_evt("sos", "需求信号", b, i, chg, vr))
         if chg <= -4 and vr >= 1.4:
-            out.append({"type": "sow", "cn": "弱势信号", "d": d,
-                        "val": _r2(chg), "vr": _r2(vr)})
-        elif up_sh >= 4 and vr >= 1.5:
-            out.append({"type": "sow", "cn": "上影放量", "d": d,
-                        "val": _r2(up_sh), "vr": _r2(vr)})
+            out.append(_evt("sow", "弱势信号", b, i, chg, vr))
+        elif up_sh >= 4 and vr >= 1.5 and not climaxish:
+            # 高潮或突破当天的上影是这根 K 线自己的一部分，不是「其后」的转弱。
+            out.append(_evt("sow", "上影放量", b, i, up_sh, vr))
         if b["l"] < lo20 and lo_sh >= 2 and b["c"] > b["l"]:
-            out.append({"type": "spring", "cn": "终极震仓", "d": d,
-                        "val": _r2(lo_sh), "vr": _r2(vr)})
+            out.append(_evt("spring", "终极震仓", b, i, lo_sh, vr))
+    _mark_stale_sow(bars, out)
     return out
 
 
 def _down_streak(bars, lookback=10):
     """近 lookback 日内最长连续阴线（收阴，不等同跌幅）长度。"""
+    return _streak_of(bars[-lookback:])
+
+
+def _streak_of(seg):
     best = cur = 0
-    for b in bars[-lookback:]:
+    for b in seg:
         if b["c"] < b["o"]:
             cur += 1
             best = max(best, cur)
         else:
             cur = 0
     return best
+
+
+def _streak_after(bars, bc_idx, lookback=10):
+    """高潮那根之后、且落在近 lookback 根里的最长连续阴线。高潮之前的阴线不算转弱。"""
+    start = max(bc_idx + 1, len(bars) - lookback)
+    return _streak_of(bars[start:])
+
+
+def _climax_failure(bars, events, today_vr):
+    """派发所需的转弱：只认最近一次抢购高潮之后、且没有被更后新高否定的证据。"""
+    bcs = [e for e in events if e["type"] == "bc"]
+    if not bcs:
+        return {"active": False, "sow": False, "streak": 0, "low_volume": False}
+    last = bcs[-1]
+    sow = any(e["type"] == "sow" and e["idx"] > last["idx"] and not e.get("stale")
+              for e in events)
+    streak = _streak_after(bars, last["idx"])
+    failed_hold = bars[-1]["c"] < last["high"]
+    low_volume = (today_vr is not None and today_vr < 1.2
+                  and last["idx"] < len(bars) - 1 and failed_hold)
+    return {"active": bool(sow or streak >= 4 or low_volume),
+            "sow": sow, "streak": streak, "low_volume": low_volume}
 
 
 def metrics(bars):
@@ -196,6 +287,12 @@ def metrics(bars):
     today_vr = vs[-1] / (sum(vs[-21:-1]) / 20)
     up_sh = (last["h"] - max(last["o"], last["c"])) / prev["c"] * 100
     lo_sh = (min(last["o"], last["c"]) - last["l"]) / prev["c"] * 100
+    events = _events(bars, n)
+    br = _range_breakout_info(bars, n - 1)
+    prior_range = None
+    if br:
+        prior_range = {"hi": _r2(br["hi"]), "d": br["d"], "age": br["age"],
+                       "above": br["above"]}
     return {
         "ok": True, "bars": n, "as_of": last["d"], "close": _r2(cur),
         "ma": {str(k): _r2(v) for k, v in ma.items()},
@@ -210,7 +307,9 @@ def metrics(bars):
                   "up_shadow": _r2(up_sh), "low_shadow": _r2(lo_sh)},
         "drawdown_from_high60": _r2(dd),
         "down_streak10": _down_streak(bars),
-        "events": _events(bars, n),
+        "events": events,
+        "prior_range": prior_range,
+        "failure": _climax_failure(bars, events, _r2(today_vr)),
     }
 
 
@@ -235,10 +334,16 @@ def classify(m):
     ev_type = {e["type"] for e in ev}
     today_vr = m["volume"]["today_vr"]
     dd = m["drawdown_from_high60"]
+    markup_ok = (vm.get("200") is not None and vm["200"] > 0
+                 and sl["ma60_20d"] is not None and sl["ma60_20d"] >= 5
+                 and sl["ma200_20d"] is not None and sl["ma200_20d"] > 0)
+    holding_break = bool((m.get("prior_range") or {}).get("above"))
+    weak = bool((m.get("failure") or {}).get("active"))
 
-    # ① 派发：长期高位 + 抢购高潮 + 转弱证据。高位是前提，避免把底部反弹误判派发。
-    weak = ("sow" in ev_type) or (m["down_streak10"] >= 4) or (today_vr is not None and today_vr < 1.2)
-    if pos is not None and pos >= 70 and "bc" in ev_type and weak:
+    # ① 派发：长期高位 + 抢购高潮 + 高潮之后的转弱。高位是前提，避免把底部反弹误判派发。
+    # 收盘仍站在刚突破的区间高之上、且上涨段条件已成立时，不因本分支先写而盖过上涨。
+    if (pos is not None and pos >= 70 and "bc" in ev_type and weak
+            and not (markup_ok and holding_break)):
         sub = "低量反抽" if (today_vr is not None and today_vr < 1.3) else "弱势测试"
         why = ("250日区间高位 %.1f%% + 出现抢购高潮 + %s；今日量比 %s ⇒ 派发区反抽"
                % (pos, "连续阴线/SOW" if m["down_streak10"] >= 4 or "sow" in ev_type else "反抽缩量",
@@ -282,17 +387,18 @@ def classify(m):
                                          "sos": True}, "anchors": anchors}
 
     # ③ 上涨：站上年线 + 中期均线陡峭上行 + 年线上行（回调即中继，不改阶段）
-    if (vm.get("200") is not None and vm["200"] > 0
-            and sl["ma60_20d"] is not None and sl["ma60_20d"] >= 5
-            and sl["ma200_20d"] is not None and sl["ma200_20d"] > 0):
+    if markup_ok:
         sub = "中继回调" if (dd is not None and dd <= -8) else "趋势推进"
         why = ("站上MA200 %+.1f%% + MA60斜率%+.2f%%、MA200斜率%+.2f%%双上行"
                " + 距60日高 %.1f%% ⇒ 上涨段%s"
                % (vm["200"], sl["ma60_20d"], sl["ma200_20d"], dd or 0, sub))
-        anchors = [
-            _anchor("MA60", m["ma"]["60"], "有效跌破 ⇒ 上涨结构破坏，改判派发/过渡"),
-            _anchor("60日高", r60["hi"], "放量站上 ⇒ 回调结束"),
-        ]
+        anchors = [_anchor("MA60", m["ma"]["60"], "有效跌破 ⇒ 上涨结构破坏，改判派发/过渡")]
+        # 60 日高若就是今日上影，收盘不可能站上自己的最高价。突破的证伪锚是被越过的区间高。
+        if holding_break and r60.get("hid") == m.get("as_of"):
+            anchors.append(_anchor(
+                "突破位", m["prior_range"]["hi"], "收盘跌破 ⇒ 突破失效"))
+        else:
+            anchors.append(_anchor("60日高", r60["hi"], "放量站上 ⇒ 回调结束"))
         return {"stage": "markup", "sub": sub, "phase": "expansion",
                 "why": why, "evidence": {"vs_ma200": vm["200"], "ma60_slope": sl["ma60_20d"],
                                          "drawdown": dd}, "anchors": anchors}
