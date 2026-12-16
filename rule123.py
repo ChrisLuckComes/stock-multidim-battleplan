@@ -6076,6 +6076,13 @@ def plan_entry(bars, ev, sym=None, *, market_regime_enabled=True, regime_index=N
             "W底自动主推暂停：2026-12回放中有成交的信号日全部跑输同期其他战法，仅保留形态观察")
         prev = result.get("note") or ""
         result["note"] = result["execution_block"] + ("｜" + prev if prev else "")
+    if (sym and str(sym).isdigit() and len(str(sym)) == 6 and bars
+            and result.get("recommend")):
+        try:
+            from gates.ash_breadth import apply_tactic_payoff_gate
+            apply_tactic_payoff_gate(result, bars[-1].get("d"))
+        except Exception:
+            pass
     return result
 
 

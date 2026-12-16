@@ -136,3 +136,22 @@ def test_breakout_primary_does_not_pick_below_zone():
     assert got["entry"] == 21.0
     pull = pick_recommend([deep], dict(z, mode="line_pullback"), us=False, bars=None)
     assert pull["entry"] == 20.64
+
+
+def test_losing_modes_stay_visible_but_are_not_auto_buys():
+    from gates.ash_breadth import apply_tactic_payoff_gate
+    line = apply_tactic_payoff_gate(
+        {"mode": "line_pullback", "recommend": True, "note": ""}, "2026-08-12")
+    assert line["mode"] == "line_pullback"
+    assert line["recommend"] is False
+    assert line["execution_block"]
+    flag = apply_tactic_payoff_gate(
+        {"mode": "flag_tl_break", "recommend": True}, "2026-08-12")
+    assert flag["recommend"] is False
+    strong = apply_tactic_payoff_gate(
+        {"mode": "downtrend_tl_break", "recommend": True}, "2026-08-12")
+    weak = apply_tactic_payoff_gate(
+        {"mode": "ma_reclaim_break", "recommend": True}, "2026-07-23")
+    assert strong["recommend"] is True
+    assert weak["recommend"] is False
+    assert weak["mode"] == "ma_reclaim_break"

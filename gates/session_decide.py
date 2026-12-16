@@ -321,9 +321,11 @@ def plan_from_files(analysis_path, notes_path=None):
                  "src": _zc.get("src") or "次日追价授权",
                  "valid_for": _zc.get("valid_for") or "仅次日",
                  "issued": str(_issued)[:10] if _issued else None}
+    plan = a.get("plan") or {}
     return {
         "code": (a.get("meta") or {}).get("code"),
         "name": (a.get("meta") or {}).get("name"),
+        "blocked": plan.get("execution_block") or None,
         "entry": entry,
         "stop": stop,
         "target": target,
@@ -1618,6 +1620,9 @@ def main(argv=None):
     atr_v = _cn_atr14(args.code, bars=daily_bars)
     if args.plan:
         p = plan_from_files(args.plan, args.notes)
+        if p.get("blocked") and args.entry is None:
+            print(p["blocked"])
+            return 2
         entry = args.entry if args.entry is not None else p["entry"]
         stop = args.stop if args.stop is not None else p["stop"]
         target = args.target if args.target is not None else p["target"]
@@ -1695,6 +1700,22 @@ def main(argv=None):
         except Exception as e:
             ch = {"action": None, "source": None, "why": "通道取数失败：%s" % e}
         d = apply_channel_handoff(d, ch, account=args.account)
+    session_date = str(day.get("date") or "")[:10]
+    if session_date:
+        try:
+            from gates.ash_breadth import STRONG, breadth_frac
+            frac = breadth_frac(session_date)
+        except Exception:
+            frac = None
+        if frac is not None:
+            d["ash_breadth"] = frac
+        if frac is not None and frac < STRONG and d.get("action") == "能买":
+            d["action"] = "不买"
+            d["limit_buy"] = None
+            d["size"] = None
+            d["reason"] = (
+                "全市场收盘站上MA20的比例 %.0f%%，低于60%%。"
+                "这个宽度下新开主推是亏的，今天不发买单。" % (frac * 100.0))
     # ★ 均线生命周期方向主闸（老罗 2026-12-01：日线+周线双确认，冲突以新规则为主）
     #   挂在 decide() 出口而非核心函数，不改现有回归结构；样本不足/异常 ⇒ 放行。
     if not getattr(args, "no_lifecycle", False):
