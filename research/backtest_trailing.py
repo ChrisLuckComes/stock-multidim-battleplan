@@ -610,8 +610,9 @@ def main():
     ap.add_argument("--be-r", type=float, default=1.0)
     ap.add_argument("--partial-t1", type=float, default=0.5)
     ap.add_argument("--partial-t2", type=float, default=0.5)
-    ap.add_argument("--regime", dest="regime", action="store_true", default=True,
-                    help="启用市场状态闸门（主引擎现役口径，默认开）")
+    ap.add_argument("--regime", dest="regime", action="store_true", default=False,
+                    help="启用市场状态闸门（2026-12-16 起主引擎默认关闭，此处同口径；"
+                         "加此开关可临时回放验证）")
     ap.add_argument("--no-regime", dest="regime", action="store_false")
     ap.add_argument("--out", default=None)
     a = ap.parse_args()

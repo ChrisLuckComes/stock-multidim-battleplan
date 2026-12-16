@@ -97,7 +97,7 @@ def test_plan_entry_gate_triggers_on_down_weak():
     bars = _make_bars()
     ev, _, _ = rule123.build_ev(bars, ticker="301069")
     assert ev is not None, "build_ev 应成功"
-    res = rule123.plan_entry(bars, ev, sym="301069")
+    res = rule123.plan_entry(bars, ev, sym="301069", market_regime_enabled=True)
     assert res["market_regime"]["broad_state"] == "down"
     assert res["mode"] == "wait", res.get("mode")
     assert res["recommend"] is False
@@ -110,7 +110,7 @@ def test_plan_entry_exempt_on_leader():
     MR.compute_market_regime = lambda *a, **k: _fixed_mkt("down", leader=True, exempt=True)
     bars = _make_bars()
     ev, _, _ = rule123.build_ev(bars, ticker="301069")
-    res = rule123.plan_entry(bars, ev, sym="301069")
+    res = rule123.plan_entry(bars, ev, sym="301069", market_regime_enabled=True)
     assert res["mode"] == "platform_break", res.get("mode")  # 豁免，不被压
     assert res.get("market_regime_veto") is not True
     print("OK  down+leader(豁免) → mode 保持 platform_break / 无 veto")
@@ -121,13 +121,31 @@ def test_plan_entry_caution_blocks_breakout_only():
     MR.compute_market_regime = lambda *a, **k: _fixed_mkt("caution", leader=False)
     bars = _make_bars()
     ev, _, _ = rule123.build_ev(bars, ticker="301069")
-    res = rule123.plan_entry(bars, ev, sym="301069")
+    res = rule123.plan_entry(bars, ev, sym="301069", market_regime_enabled=True)
     assert res["mode"] == "wait", res.get("mode")            # 突破类被压
     _CORE_HOLDER["mode"] = "ma_bull_align"
-    res2 = rule123.plan_entry(bars, ev, sym="301069")
+    res2 = rule123.plan_entry(bars, ev, sym="301069", market_regime_enabled=True)
     assert res2["mode"] == "ma_bull_align", res2.get("mode")  # 低吸类不压
     _CORE_HOLDER["mode"] = "platform_break"
     print("OK  caution → 仅禁突破类(platform_break→wait)，低吸(ma_bull_align)放行")
+
+
+def test_plan_entry_default_gate_off():
+    """2026-12-16 老罗「关闭该闸门」：默认不传开关 ⇒ 宽基 down+RS 弱也不压 recommend。"""
+    rule123._plan_entry_core = _fake_core
+    MR.compute_market_regime = lambda *a, **k: _fixed_mkt("down", leader=False)
+    bars = _make_bars()
+    ev, _, _ = rule123.build_ev(bars, ticker="301069")
+    # 用未被「自动主推暂停」的战法，隔离本条只验证 regime 闸门默认关
+    _CORE_HOLDER["mode"] = "ma_bull_align"
+    try:
+        res = rule123.plan_entry(bars, ev, sym="301069")
+    finally:
+        _CORE_HOLDER["mode"] = "platform_break"
+    assert res["mode"] == "ma_bull_align", res.get("mode")
+    assert res["recommend"] is True, res.get("execution_block")
+    assert res.get("market_regime_veto") is not True
+    print("OK  默认关闭市场状态闸门 → 宽基 down+RS 弱也不压 recommend")
 
 
 def test_evaluate_forwards_market_regime_to_out():
@@ -157,6 +175,7 @@ if __name__ == "__main__":
     test_plan_entry_gate_triggers_on_down_weak()
     test_plan_entry_exempt_on_leader()
     test_plan_entry_caution_blocks_breakout_only()
+    test_plan_entry_default_gate_off()
     test_evaluate_forwards_market_regime_to_out()
     test_evaluate_disabled_flag()
     print("\n全部端到端接线验证通过 ✅")

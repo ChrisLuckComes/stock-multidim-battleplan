@@ -110,7 +110,7 @@
 
 | 层级 | 指标 | 真源 |
 |---|---|---|
-| 大盘方向 | 宽基 MA10/MA20 三态（up / caution / down）+ 个股 RS 脱钩豁免 | `gates/market_regime.py` |
+| 大盘方向 | 宽基 MA10/MA20 三态（up / caution / down）+ 个股 RS 脱钩豁免（⚑ 2026-12-16 起闸门默认关闭：A股回放无筛选力，数据仍可参考） | `gates/market_regime.py` |
 | 市场宽度 | 情绪分 `width` 维度（上涨家数占比，中性点 45%） | `gates/market_sentiment.py` |
 | 板块跟随 | **扩散度**（板块内上涨家数 / 有效家数 ≥70%）+ 超额 ≥1.5pt | `gates/sector_selfcalc.py` |
 

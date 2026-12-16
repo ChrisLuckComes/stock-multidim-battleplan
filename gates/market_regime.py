@@ -16,8 +16,12 @@
 广度（涨跌家数 / 涨停跌停比）：仅作标记（breadth_marker），日常不干预，
 极端值才提示（C 决策：只标记不入场）。本模块不单独取广度数据，留字段供上游接入。
 
-开关：默认开（market_regime_enabled=True）。市场分流（老罗 2026-10-15：美股也要有
-regime，与 A 股同一套 RS 逻辑，不重复实现）：
+开关：**2026-12-16 起默认关**（老罗「关闭该闸门，A股确实不适用」）。补全宽基历史日线后
+800只×60截点移动止盈回测：闸门开/关全样本 avgR −0.2058 vs −0.2065（PF 均 0.775），
+被拦组 −0.223 反而略好于放行组 −0.276（逐日均值差 t=0.58 不显著）⇒ A 股无筛选力。
+`plan_entry` / `evaluate` 默认 `market_regime_enabled=False`（CLI 用 `--market-regime`
+可临时启用验证）。模块函数保留（单测/研究/`quick_strength` 的 RS 复用仍走这里）。
+市场分流（老罗 2026-10-15：美股也要有 regime，与 A 股同一套 RS 逻辑，不重复实现）：
 - A 股（6 位代码）按板块选宽基（BROAD_BY_BOARD）；
 - 美股（字母 ticker）选 QQQ / SPY（纳指100ETF 主、标普500ETF 备，腾讯 usXXXX
   与 A 股指数同一取数通道，fetch_index_bars 通用）；

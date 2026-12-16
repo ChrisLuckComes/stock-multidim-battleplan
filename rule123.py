@@ -6017,15 +6017,17 @@ def attach_higher_ride(result, bars):
     return result
 
 
-def plan_entry(bars, ev, sym=None, *, market_regime_enabled=True, regime_index=None,
+def plan_entry(bars, ev, sym=None, *, market_regime_enabled=False, regime_index=None,
                ma_lifecycle_enabled=True):
     """公开入口：`_plan_entry_core` 的结果再套各层闸门。
 
     ★ `sym` 用于永久黑名单的**出口兜底**（CLI 已在 player入口拦截，这里防的是
     有人绕过 CLI 直接调本函数——回测脚本 / probe / 其他编排入口）。
-    ★ `market_regime_enabled`（默认开，老罗 2026-10-15 拍板）：市场状态闸门 ——
-    宽基 MA10/MA20 三态 + 个股 RS 脱钩检测，宽基向下时 RS 强（龙头/防御）豁免、不误杀。
-    `regime_index` 可显式覆盖宽基基准（如已知属中证1000→sh000852）。
+    ★ `market_regime_enabled`（默认关，老罗 2026-12-16 拍板「关闭该闸门，A股确实不适用」）：
+    原市场状态闸门（宽基 MA10/MA20 三态 + 个股 RS 脱钩豁免）。补全 8 个宽基历史日线后
+    800只×60截点回测：开/关 avgR −0.2058 vs −0.2065（PF 均 0.775），被拦组反而略好于
+    放行组（t=0.58 不显著）⇒ A 股无筛选力，默认关闭。模块保留，传 True 可临时启用验证。
+    `regime_index` 仅在启用时有效（如已知属中证1000→sh000852）。
     ★ `ma_lifecycle_enabled`（默认开，老罗 2026-12-01 拍板·冲突以新规则为主）：
     均线生命周期四阶段方向主闸 —— 日线 MA50/150/200 + 周线 MA10/30/40 双确认阶段2
     才放行做多；阶段1/3观望、阶段4空仓/做空一律禁开新多。战法买点仍要给，但被压 recommend。
@@ -6505,7 +6507,7 @@ def build_ev(bars, drop_live=False, ticker=None):
     return ev, bars, meta
 
 
-def evaluate(sym, data_file=None, eod=False, *, market_regime_enabled=True, regime_index=None):
+def evaluate(sym, data_file=None, eod=False, *, market_regime_enabled=False, regime_index=None):
     bars, last_q, qmeta = get_bars(sym, data_file)
     _us = qmeta or {}                       # 美股：session/as_of/prev_close
     sym_code = str(sym).split(".")[0] if sym else ""
@@ -6796,7 +6798,7 @@ if __name__ == "__main__":
     syms, data_map = [], {}
     eod = False
     out_path = None
-    market_regime_enabled = True
+    market_regime_enabled = False          # 2026-12-16 起默认关闭（A股回测无筛选力）
     regime_index = None
     i = 0
     while i < len(args):
@@ -6813,6 +6815,10 @@ if __name__ == "__main__":
             continue
         if a == "--eod":
             eod = True
+            i += 1
+            continue
+        if a == "--market-regime":
+            market_regime_enabled = True
             i += 1
             continue
         if a == "--no-market-regime":
