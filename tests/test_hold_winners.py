@@ -52,6 +52,13 @@ def test_intact_leg_is_soft_hold():
     assert block["pushback"] is None
 
 
+def test_hard_stop_pierce_is_not_a_wrong_sell():
+    block = review_sell(_leg(low=92, close=101, price=101, hard_stop=95,
+                             support=95, stop=95), sold_px=94)
+    assert block["verdict"] == "unknown"
+    assert block["action"] != "reentry"
+
+
 def test_intraday_pierce_is_a_shake_not_a_break():
     block = review_sell(_leg(low=36.8, price=40.2), sold_px=39.5)
     assert block["shake"] is True

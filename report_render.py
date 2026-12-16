@@ -321,6 +321,9 @@ def pick_rec(a):
     _wg = _us_wy_gate(a)
     if _wg is not None and not _wg["allow_new_long"]:
         return None
+    _plan = a.get("plan") or {}
+    if _plan.get("execution_block") or _plan.get("recommend") is False:
+        return None
     top = a.get("odds_top")
     rec = a.get("odds_recommend")
     # ★ 2026-11-19 修（伟测 688372）：`odds_recommend` 为空不代表「回落到 odds_top 更好」——
@@ -1037,13 +1040,10 @@ def build_oneline(a, n):
         #   预案层 wait ≠ 无可执行动作 —— 盘中通道（量能突变/关键位突破）放行的
         #   先手仓必须上首屏，否则③放行的信号永远到不了读者（利元亨 11:00 正因）。
         #   与预案**并列不覆盖**：预案行的 wait 原因仍在「结论来源」里。
+        if p.get("execution_block"):
+            return ("结论：<b>不做</b> —— %s。%s"
+                    % (esc(p.get("execution_block")), _src_txt))
         _ia = a.get("intraday_action") or {}
-        if _ia:
-            return ("结论：<b>盘中先手 1/3 仓 · 挂 %s</b>，止损 <b>%s</b>，"
-                    "估算最大亏约 %s 元（T+1 跳空，实际只大不小）；"
-                    "预案层仍 %s（wait 原因见结论来源）。%s"
-                    % (num(_ia.get("entry")), num(_ia.get("stop")),
-                       num(_ia.get("est_loss"), 0), esc(p.get("mode")), _src_txt))
         _ext = a.get("atr_extension") if isinstance(a.get("atr_extension"), dict) else {}
         if _ext.get("ban_new_long"):
             _bl = ((_ext.get("banned_levels") or {}).get("rec")
@@ -1056,13 +1056,20 @@ def build_oneline(a, n):
             return ("结论：<b>不做（延伸过度）</b> —— %s %s%s"
                     % (esc(_ext.get("ban_reason") or _ext.get("line") or "满 7 倍 ATR 高于 MA50，禁开/不追"),
                        _px, _src_txt))
+        if _ia and not p.get("ma_lifecycle_veto"):
+            return ("结论：<b>盘中先手 1/3 仓 · 挂 %s</b>，止损 <b>%s</b>，"
+                    "估算最大亏约 %s 元（T+1 跳空，实际只大不小）；"
+                    "预案层仍 %s（wait 原因见结论来源）。%s"
+                    % (num(_ia.get("entry")), num(_ia.get("stop")),
+                       num(_ia.get("est_loss"), 0), esc(p.get("mode")), _src_txt))
         return ("结论：<b>不做</b> —— 引擎未给出合格档（mode=%s · recommend=%s），"
                 "不凭形态硬凑一个价。%s"
                 % (esc(p.get("mode")), p.get("recommend"), _src_txt))
     # ⚑ R 标签必须反映真实口径（MEMORY §3.5）：t1 算不出时引擎会回落到远端墙算 R，
     #   东岳硅材 300821 那样会得出 33.78 这种数字 —— 写在结论第一句而不标注，
     #   等于拿虚高赔率当决策依据。
-    _r1_is_t1 = not rec.get("r1_basis") or str(rec["r1_basis"]).startswith("t1")
+    _basis = str(rec.get("r1_basis") or "t1")
+    _r1_is_t1 = _basis.startswith("t1") or "targets.t1" in _basis
     _rlbl = "R→t1" if _r1_is_t1 else "R（t1 缺失·按远端墙）"
     return ("结论：<b>%s 挂限价买</b>，止损 <b>%s</b>，%s <b>%s</b>；"
             "收盘破止损即离场；结构未破不要轻易卖出赢家（hold_winners）。"

@@ -455,7 +455,8 @@ def main():
         _cands.append((f"反抽R1({R1:.2f})不过空", R1, _cs(R1)))
     # 主 RR / 门槛 / 临界表一律 T1 口径；T2/R2 同源展示，不得用远目标凑过 1.5R。
     # 改前候选把「目标」写成 T2、RR 却按 T1 算，展示与门槛不是同一个价。
-    for name, e, cs in _cands:
+    for name, e, cs in (
+            (name, e, max(cs, _p["stop"])) for name, e, cs in _cands):
         obj = short_objectives(e, cs, t1, t2)
         noise = (cs - e) < NOISE_ATR * atr
         tag = "  ⚠ 噪声带（止损距离 <0.25×ATR，假赔率）" if noise else ""

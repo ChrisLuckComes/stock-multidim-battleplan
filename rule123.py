@@ -2749,8 +2749,11 @@ def measured_target(bars, mode, ev, entry, atr_v):
         pole_h = pole_hi - pole_lo
         if pole_h < atr_v:
             return None
-        return {"kind": "flag", "target1": round(entry + pole_h, 2),
-                "measure": round(pole_h, 2), "breakout": round(entry, 2)}
+        brk = fl.get("tl_now")
+        if not isinstance(brk, (int, float)):
+            brk = entry
+        return {"kind": "flag", "target1": round(brk + pole_h, 2),
+                "measure": round(pole_h, 2), "breakout": round(brk, 2)}
     if mode == "w_bottom_break":
         wb = (ev.get("w_bottom") or {})
         neck = wb.get("neckline")
@@ -2803,11 +2806,8 @@ def targets(bars, mode, z, atr_v, entry, Hs, ev=None):
         above = [h for h in resist if h > t1 + 0.2 * atr_v]
         t2 = above[0] if above else round(t1 + 2.0 * atr_v, 2)
         rr = round((t1 - entry) / risk, 2) if risk and risk > 0 else None
-        # ★ 深度 review P1 修（2026-11-05）：所有 t1 出口统一过 need=entry+RR_GATE*risk。
-        #   测幅目标若给出 R<RR_GATE，如实标「无合格目标」，不拿它撑虚高盈亏比。
-        if rr is not None and rr < RR_GATE:
-            t1 = None
-            t2 = None
+        # 测幅不够 1.5R 也保留这面近墙。擦掉它会在后面被当成没有目标，再编一个更远的墙。
+        # 赔率不够由 R 闸拒绝，不用换目标来凑。
         return {
             "target1": round(t1, 2) if t1 is not None else None,
             "target2": round(t2, 2) if t2 is not None else None,
@@ -3196,8 +3196,9 @@ def attach_zone_exec(plan, bars, atr_v):
             f"（R≥{RR_GATE} 需 ≤{round(cap, 2)}），本单撤销")
         z["no_odds_in_zone"] = round(cap, 2)
         return plan
-    z["exec_lo"] = round(max(float(lo), min(cap, float(hi))), 2)
-    z["exec_hi"] = round(float(hi), 2)
+    tradable_hi = min(float(hi), max(float(lo), float(cap)))
+    z["exec_lo"] = round(float(lo), 2)
+    z["exec_hi"] = round(tradable_hi, 2)
     anchor = min(float(hi), round(float(last_c) * (1.0 + ZONE_CHASE_GAP), 2))
     cstop = max(float(hard), round(anchor - (float(t1) - anchor) / RR_GATE, 2))
     if anchor > cap + 1e-9 and cstop < anchor - 1e-9:
@@ -4481,15 +4482,14 @@ def ma_reclaim_break(bars, ev, atr_v, last_c, res_win=25):
     #   ① near_wall 降级为**第一目标 / 减仓参考**（到达率 87.9%，很好用），
     #      不再当盈亏比天花板；
     #   ② 真正的持仓目标 = `target_ext`（能给 RR_GATE 的最近真阻力）；
-    #   ③ 判据从单一 R>=1.5 换成**期望值** E = P_break × R_ext − (1−P_break) × 1。
-    #      E > 0 即可做（风险用仓位控，不用否决控）；远景(space_open) 一律不给 E。
+    #   ③ 旧期望值 E = 近墙概率 × 远目标R − (1−P) 已停用：两个事件不是同一件事。
     _ext_price, _ext_from, _ext_open = _t0_ext_target(bars, trigger, hard, atr_v)
     _rr_ext = (round((_ext_price - trigger) / (trigger - hard), 2)
                if (_ext_price and trigger > hard) else None)
     # 远景不作买点依据 ⇒ 不给期望值（实测到目标率 0%、收益中位 −0.7%）
     _p_break = None if _ext_open else T0_P_BREAK.get(grade)
-    _exp_r = (round(_p_break * _rr_ext - (1.0 - _p_break) * 1.0, 2)
-              if (_p_break is not None and _rr_ext is not None) else None)
+    # 近墙触达率不是远目标兑现率，不能再乘成准入期望。字段保留为空，避免旧消费方误用。
+    _exp_r = None
 
     # 买点前置幅度：过昨高买 vs 现价
     prem_pct = (trigger - last_c) / last_c * 100
@@ -4647,9 +4647,9 @@ def ma_reclaim_break(bars, ev, atr_v, last_c, res_win=25):
                f"／持仓目标 {_ext_price}"
                + (f"（{_ext_from}）" if _ext_from else "")
                + (f" R={_rr_ext:.2f}" if _rr_ext is not None else "")
-               + (f" ⇒ 期望值 E={_exp_r:+.2f}R（突破概率 {_p_break:.0%}）"
-                  if _exp_r is not None else
-                  " ⇒ 上方无能给 R≥1.5 的真阻力（远景口径），**不作买点依据**")
+               + (" ⇒ 近墙历史触达率不作为远目标兑现概率，expected_r 停用"
+                  if _exp_r is None else
+                  f" ⇒ 期望值 E={_exp_r:+.2f}R（突破概率 {_p_break:.0%}）")
                if _ext_price and _rr_nw is not None else "")
             + (f" ★ 止损锚取自**触发日前一根K低点 {round(_pk_low, 2)}**"
                f"（{d0['d']} 低点，距触发价 {_pk_low_atr}×ATR）—— "
@@ -4751,14 +4751,39 @@ def ma_bull_align(bars, ev, atr_v, last_c):
             "ma_state": _ma_state,
             "recommend": False,
             "why": "；".join(_why) if _why else "暂不满足",
+            "exit_rule": {
+                "condition": "MA5<MA7 或 MA7<MA10（带0.5%容差，与买入对称）",
+                "ma5_lt_ma7": bool(not stands_above(ma5, ma7)),
+                "ma7_lt_ma10": bool(not stands_above(ma7, ma10)),
+                "triggered": bool(not stands_above(ma5, ma7) or not stands_above(ma7, ma10)),
+            },
         }
     # 成立：计算买区与止损
     # 触发价 = 现价（盘中排列成立即买，不要求过突破高点）
     trigger = round(last_c, 2)
-    # 兜底硬止损锚 = 长均托底位中离现价更近者（趋势线 MA20；MA60 为更深支撑）。
-    # 两者均在价格下方（supported 已保证），取较大值（更贴近价格 = 更紧的托底）。
-    _hard = ma20 if ma20 >= ma60 else ma60
-    _hard_name = "MA20" if ma20 >= ma60 else "MA60"
+    # 容差只用于识别排列。止损锚必须严格低于买价，不能把仍压在价格上的均线当止损。
+    _below = [(ma20, "MA20"), (ma60, "MA60")]
+    _below = [(px, name) for px, name in _below if px < last_c]
+    if not _below:
+        return {
+            "setup_kind": "ma_bull_align",
+            "mode": None,
+            "tier": "T1",
+            "priority": 1,
+            "role": "primary_entry",
+            "aligned": aligned,
+            "supported": supported,
+            "ma_state": _ma_state,
+            "recommend": False,
+            "why": "长均线没有落在买价下方，不能给出有效止损",
+            "exit_rule": {
+                "condition": "MA5<MA7 或 MA7<MA10（带0.5%容差，与买入对称）",
+                "ma5_lt_ma7": bool(not stands_above(ma5, ma7)),
+                "ma7_lt_ma10": bool(not stands_above(ma7, ma10)),
+                "triggered": bool(not stands_above(ma5, ma7) or not stands_above(ma7, ma10)),
+            },
+        }
+    _hard, _hard_name = max(_below, key=lambda item: item[0])
     hard = round(_hard, 2)
     risk_pct_v = (last_c - hard) / last_c * 100
     risk_atr = round((last_c - hard) / atr_v, 2) if atr_v else None
@@ -6055,6 +6080,12 @@ def plan_entry(bars, ev, sym=None, *, market_regime_enabled=True, regime_index=N
     #   否则会被后续整体替换 buy_zone 的分支抹掉。
     #   `plan_entry` 是薄壳，作用域里没有 atr_v（_plan_entry_core 内的局部量），故此处现算。
     result = attach_zone_exec(result, bars, atr14(bars))
+    if result.get("mode") == "w_bottom_break" and result.get("recommend"):
+        result["recommend"] = False
+        result["execution_block"] = (
+            "W底自动主推暂停：2026-12回放中有成交的信号日全部跑输同期其他战法，仅保留形态观察")
+        prev = result.get("note") or ""
+        result["note"] = result["execution_block"] + ("｜" + prev if prev else "")
     return result
 
 

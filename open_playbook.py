@@ -940,6 +940,8 @@ def from_analysis(a, n=None):
     n = n or {}
     plan = a.get("plan") or {}
     meta = a.get("meta") or {}
+    if plan.get("execution_block"):
+        return None
     # ★ 2026-11-19 修（伟测 688372）：引擎判「突破已延伸·不追」且没有推荐档时，
     #   **不许回落到 odds_primary** —— 那会把 80.64/77.97（0.39×ATR 薄止损、
     #   且买价已在硬止损 88.42 之下）拼成一份"看起来能用"的作战表，

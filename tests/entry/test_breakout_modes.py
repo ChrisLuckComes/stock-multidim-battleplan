@@ -83,7 +83,8 @@ def test_plan_w_bottom_break():
     plan = plan_entry(bars, ev)
     assert plan["mode"] == "w_bottom_break", plan
     assert plan["priority"] == 1
-    assert plan["recommend"] is True
+    assert plan["recommend"] is False
+    assert "暂停" in (plan.get("execution_block") or "")
     assert plan["buy_zone"]["anchor"] == "w_neckline"
     assert abs(plan["buy_zone"]["level"] - neck) < 0.01
 

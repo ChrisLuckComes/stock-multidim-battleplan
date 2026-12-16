@@ -362,7 +362,7 @@ def ash_lots(account, entry, stop, code,
         return None
     if entry <= stop:
         return None
-    cap = cap_amt or ash_single_cap(account)
+    cap = ash_single_cap(account) if cap_amt is None else cap_amt
     n = int(min(account * risk_pct / (entry - stop), cap / entry))
     n = ash_round_qty(n, code)
     if n <= 0:
@@ -1865,14 +1865,22 @@ def aggregate_5m(minutes, date):
         b = buckets.get(end)
         if b is None:
             buckets[end] = {"d": "%s %s" % (day, end), "o": px_o, "h": px_h,
-                            "l": px_l, "c": px_c, "v": vol}
+                            "l": px_l, "c": px_c, "v": vol, "_last": t}
             order.append(end)
         else:
             b["h"] = max(b["h"], px_h)
             b["l"] = min(b["l"], px_l)
             b["c"] = px_c
             b["v"] += vol
-    return [buckets[k] for k in order]
+            if t > b["_last"]:
+                b["_last"] = t
+    out = []
+    for k in order:
+        b = buckets[k]
+        if b.pop("_last", "") < k:
+            continue
+        out.append(b)
+    return out
 
 
 def _channel_action(kind, entry, stop, qty, account, target, extra):

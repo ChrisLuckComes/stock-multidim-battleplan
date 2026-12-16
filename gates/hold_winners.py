@@ -183,6 +183,18 @@ def structure_view(facts):
         elif saw_ma:
             broken.append("收盘已在关键均线下方")
 
+    hard = _num(facts.get("hard_stop"))
+    if (hard is not None and low is not None and close is not None
+            and low <= hard < close):
+        return {
+            "intact": None,
+            "reasons": ["盘中低点 %s 触及硬止损 %s，收盘 %s 守住；不能据此判错卖或接回"
+                        % (_fmt(low), _fmt(hard), _fmt(close))],
+            "broken": [],
+            "shake": True,
+            "support": support,
+            "ambiguous_stop": True,
+        }
     if broken:
         intact = False
     elif reasons:

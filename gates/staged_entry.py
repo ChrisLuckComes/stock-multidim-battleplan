@@ -212,16 +212,28 @@ def tranches(plan=None, account=None, weights=WEIGHTS, bars=None):
         return []
 
     try:
-        from probe_intraday import ash_lots
+        from probe_intraday import ash_round_qty
     except Exception:
         return []
 
+    code = str(plan.get("code") or "")
+    is_us = code.isalpha()
+    risk_ps = entry - stop
+    remain_risk = float(account) * 0.015
+    cash = plan.get("cash")
+    remain_cash = float(cash) if isinstance(cash, (int, float)) and cash > 0 else float(account)
     out = []
     cum = 0.0
     for i, wt in enumerate(weights, 1):
         cum += wt
-        risk_pct = 0.015 * wt           # 总预算固定，按档切分
-        qty = ash_lots(account, entry, stop, plan.get("code") or "", risk_pct=risk_pct)
+        risk_pct = 0.015 * wt
+        leg_risk = min(float(account) * risk_pct, remain_risk)
+        raw = int(min(leg_risk / risk_ps, remain_cash / entry)) if risk_ps > 0 and entry > 0 else 0
+        qty = raw if is_us else ash_round_qty(raw, code)
+        if qty < 1 or qty * risk_ps > remain_risk + 1e-6 or qty * entry > remain_cash + 1e-6:
+            qty = 0
+        remain_risk -= qty * risk_ps
+        remain_cash -= qty * entry
         out.append({
             "n": i,
             "weight": wt,

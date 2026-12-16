@@ -612,9 +612,11 @@ def single_cap_with_cash(account, cash=None):
     5 万硬顶是**绝对额**，不能被「账户里恰好有钱」豁免。
     """
     cap = P.ash_single_cap(account)
-    if cash:
-        return min(cash, cap) if cap else cash
-    return cap
+    if cash is None:
+        return cap
+    if cash <= 0:
+        return 0
+    return min(cash, cap) if cap else cash
 
 
 def limit_touch_rate(bars, limit_px, horizon=1):
@@ -1723,8 +1725,9 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
             #   （账户 × US_RISK_PCT ÷ 每股风险，再用「账户 / 价格」夹上限）。
             #   传了 cash 再用真实可用现金夹一次 —— 账户总额 ≠ 能动用的钱。
             rec["qty"] = P.us_lots(account, rec["entry"], _sz_stop)
-            if rec["qty"] and cash:
-                rec["qty"] = max(1, min(rec["qty"], int(cash / rec["entry"])))
+            if rec["qty"] and cash is not None:
+                room = int(cash / rec["entry"]) if rec["entry"] else 0
+                rec["qty"] = min(rec["qty"], max(0, room))
         else:
             #   ★ cash（真实可用现金）传入时作为单笔金额上限：**账户总额 ≠ 能动用的钱**。
             #     持续持仓的账户上两者能差一半（688152：账户 5 万，已持 21,574 元，

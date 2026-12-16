@@ -124,46 +124,52 @@ def predict(b, code, R, BA):
 
 # ─────────────────────────── 评估 ───────────────────────────
 
+ROUND_TRIP = 0.002
+
+
 def evaluate(rec, future, ctx):
-    """用 T 之后真实 bar 判定成交 / 止损 / 达标。返回 dict。"""
+    """T 之后的 bar 才可能成交。A 股成交当日不能卖，盈亏按真实成交价和往返成本。"""
     e = float(rec["entry"])
     stop = float(rec["stop"])
     tgt = rec.get("t1_used")
-    tgt = float(tgt) if tgt is not None else None
-    risk = e - stop
-    if risk <= 0:
+    tgt = float(tgt) if isinstance(tgt, (int, float)) else None
+    if e <= stop or not future:
         return {"status": "invalid", "r": None}
-    above = e > ctx["last_c"] + 1e-9
-    filled = False
+    above = e > float(ctx["last_c"]) + 1e-9
+    fill_px = None
     for k, bar in enumerate(future):
-        o, h, l, c = bar["o"], bar["h"], bar["l"], bar["c"]
-        if not filled:
+        o = float(bar["o"])
+        h = float(bar["h"])
+        l = float(bar["l"])
+        if fill_px is None:
             hit = (h >= e) if above else (l <= e)
             if not hit:
                 continue
-            filled = True
             fill_px = max(o, e) if above else min(o, e)
-            # 成交当根也可能直接扫损 / 达标
-            if l <= stop:
-                exit_px = min(o, stop) if o <= stop else stop
-                return _mk("stop", exit_px, e, risk, k + 1, fill_px)
-            if tgt is not None and h >= tgt:
-                return _mk("target", tgt, e, risk, k + 1, fill_px)
             continue
+        risk = fill_px - stop
+        if risk <= 0:
+            return {"status": "invalid", "r": None}
+        if o <= stop:
+            return _mk("stop", o, fill_px, risk, k + 1, fill_px)
         if l <= stop:
-            exit_px = min(o, stop) if o <= stop else stop
-            return _mk("stop", exit_px, e, risk, k + 1, e)
+            return _mk("stop", stop, fill_px, risk, k + 1, fill_px)
+        if tgt is not None and o >= tgt:
+            return _mk("target", o, fill_px, risk, k + 1, fill_px)
         if tgt is not None and h >= tgt:
-            return _mk("target", tgt, e, risk, k + 1, e)
-    if not filled:
+            return _mk("target", tgt, fill_px, risk, k + 1, fill_px)
+    if fill_px is None:
         return {"status": "miss", "r": 0.0, "bars": len(future)}
-    last = future[-1]["c"]
-    return _mk("expiry", last, e, risk, len(future), e)
+    risk = fill_px - stop
+    if risk <= 0:
+        return {"status": "invalid", "r": None}
+    return _mk("expiry", float(future[-1]["c"]), fill_px, risk, len(future), fill_px)
 
 
-def _mk(status, exit_px, e, risk, bars, fill_px):
-    return {"status": status, "r": (exit_px - e) / risk,
-            "ret_pct": (exit_px - e) / e * 100.0,
+def _mk(status, exit_px, entry_px, risk, bars, fill_px):
+    cost = float(fill_px) * ROUND_TRIP
+    return {"status": status, "r": (exit_px - entry_px - cost) / risk,
+            "ret_pct": (exit_px - entry_px - cost) / entry_px * 100.0,
             "bars": bars, "fill_px": fill_px}
 
 
@@ -204,7 +210,8 @@ def run(args):
                 errs[ctx["err"]] += 1
                 continue
             row = {"code": code, "T": T, "ctx": ctx}
-            if not rec or rec.get("entry") is None:
+            if (not plan or not plan.get("recommend") or plan.get("execution_block")
+                    or not rec or rec.get("entry") is None):
                 row["status"] = "no_rec"
                 recs.append(row)
                 continue

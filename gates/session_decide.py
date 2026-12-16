@@ -948,7 +948,8 @@ def decide(day, summary, entry, stop, target, cap=None, account=None,
     from levels import NOISE_ATR
     _min_risk = NOISE_ATR * float(atr or 0.0)
     min_stop_applied = False
-    if _min_risk > 0 and (price - stop_eff) < _min_risk:
+    # 噪声距离只处理「还在原止损上方、但贴得太近」。已经跌破原止损时不得把止损下移后再判能买。
+    if price > stop_eff and _min_risk > 0 and (price - stop_eff) < _min_risk:
         stop_eff = price - _min_risk
         min_stop_applied = True
     buy_cap = resolve_cap(entry, stop_eff, target, cap, pre, day_open, structure_base)
@@ -1170,6 +1171,10 @@ def decide(day, summary, entry, stop, target, cap=None, account=None,
         # ★ 软约束只否决「追高」（价格远离均线），不否决回踩/均线附近（老罗 2026-10-13 纠偏）
         if dev > CHASE_DEV_PCT and not near_zone:
             return _reject(tape["text"] + " 价格已远离分时均线（%+.1f%%），不追高。" % dev)
+    explicit_cap = (gates or {}).get("explicit")
+    if explicit_cap is not None and price > float(explicit_cap) + 1e-9:
+        return _reject("现价 %.2f 高于你给的买入上限 %.2f，不交接盘中通道。"
+                       % (price, float(explicit_cap)))
     if buy_cap is not None and price > buy_cap + 1e-9 and not near_zone:
         if tight == "显式cap":
             return _reject("现价 %.2f 高于你给的买入上限 %.2f，不交接盘中通道。"

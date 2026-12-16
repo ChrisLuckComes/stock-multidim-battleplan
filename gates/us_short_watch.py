@@ -131,8 +131,8 @@ def one_card(sym, pairs, allow_night=True):
             # ⚠ 只留**距现价 ≤1.5×ATR** 的反抽位：太远的反抽（如 +24%）当日摸不到，
             #   报了也是噪音（老罗：一屏干净、别看无效档）。
             if lvl > anchor and (lvl - anchor) <= 1.5 * atr:
-                stop = max(prev_low5, lvl - 1.0 * atr) if atr else prev_low5
-                if stop < lvl:
+                stop = lvl + (0.30 * atr if atr else 0)
+                if stop > lvl:
                     chase.append((nm, lvl, stop))
     grade, score = ctx_grade(ctx) if ctx else ("无背景", 0)
     # 背景下入场信号（最新一笔）
@@ -307,8 +307,11 @@ def _verdict(c):
         return "不推荐", ("结构空点未达可挂口径（最佳 RR(T1) %.2f；需 ≥1.5，或反抽接近 1.5，或 RR≥0.80 且正股到 T1≥3%%）"
                           % best_rr)
     # 硬闸④：可执行（只做反向ETF）
-    if not (c.get("etf") or {}).get("code"):
+    etf = c.get("etf") or {}
+    if not etf.get("code"):
         return "不推荐", "无反向ETF映射 ⇒ 无法落地（只做反向ETF）"
+    if etf.get("error"):
+        return "不推荐", "反向ETF无同基准报价，不能用正股价格代替"
     # ── 排序器：背景年龄（越新越好，只分档不否决；用**当前**背景年龄，信号年龄仅兜底）──
     #   ⚑ 必须用当前背景年龄（波段已成立的时长），不能用信号当时的年龄——
     #     信号是 30+ 天前发的，不等于现在"早"，否则会把老波段误判成"优先"。
@@ -444,7 +447,7 @@ def brief_line(c):
                      % ((gp / c["close"] - 1) * 100 if c["close"] else 0))
             if e.get("code"):
                 ge = etf_from_underlying(gp, ref, er, lev)
-                out.append("            可挂临界入场 ETF ≥ %.4g（正股 ≥ %.2f）｜当前 ETF %.4g / 正股 %.2f → %s"
+                out.append("            可挂临界入场 ETF ≤ %.4g（正股 ≥ %.2f）｜当前 ETF %.4g / 正股 %.2f → %s"
                            % (ge, gp, etf_now, c["close"], state))
             else:
                 out.append("            可挂临界入场 ≥ %.2f（当前 %.2f）→ %s"
@@ -530,7 +533,7 @@ def line(c):
                      % ((gp / c["close"] - 1) * 100 if c["close"] else 0))
             if e.get("code"):
                 ge = etf_from_underlying(gp, ref, er, lev)
-                out.append("            可挂临界入场 ETF ≥ %.4g（正股 ≥ %.2f）｜当前 ETF %.4g / 正股 %.2f → %s"
+                out.append("            可挂临界入场 ETF ≤ %.4g（正股 ≥ %.2f）｜当前 ETF %.4g / 正股 %.2f → %s"
                            % (ge, gp, etf_from_underlying(c["close"], ref, er, lev),
                               c["close"], state))
             else:

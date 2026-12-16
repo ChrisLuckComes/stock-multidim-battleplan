@@ -60,7 +60,8 @@ def test_capped_zone_gets_next_day_chase():
     assert ch["stop"] < ch["limit"], "止损必须落在授权价之下"
     assert ch["stop"] > 90.0 - 1e-9, "止损不得比原硬止损更宽"
     assert ch["valid_for"] == "仅次日"
-    assert z["exec_lo"] == pytest.approx(98.0), "可执行带下沿 = max(lo, cap)"
+    assert z["exec_lo"] == pytest.approx(95.0)
+    assert z["exec_hi"] == pytest.approx(98.0), "可执行上沿是买区与1.5R上限的较低者"
 
 
 def test_cap_above_hi_needs_no_chase():

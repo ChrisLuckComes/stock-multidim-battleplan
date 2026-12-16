@@ -349,14 +349,14 @@ def auto_plan_us(minutes, atr, pre):
     min_risk = NOISE_ATR * a
     if cur - stop < min_risk:
         stop = cur - min_risk
-    # ★ 真实阻力 = max(近 HIGH_N 高, cur+2.5×ATR)。不用「近高」单锚——美股直线拉升时
-    #   近高≈现价 ⇒ R 坍缩 ⇒ 误杀（老罗 2026-10-13：直线拉升根本追不上，禁了就买不进）。
-    #   cur+2.5×ATR 给一个前瞻阻力，保证 R 不退化；风险由硬止损(T+0)兜底。
-    target = max(high, cur + 2.5 * a)
-    if target <= cur:
-        target = cur + 2.5 * a
+    # 近高明显高于现价时，仍用 max(近高, 现价+2.5×ATR)，避免直线拉升把 R 算没。
+    # 近高贴着现价时不再编一个 2.5×ATR 远目标，否则噪声止损会算出十几倍假赔率。
+    if high > cur + min_risk:
+        target = max(high, cur + 2.5 * a)
+    else:
+        target = None
     return {"entry": round_px(cur), "stop": round_px(stop),
-            "target": round_px(target), "cap": None}
+            "target": None if target is None else round_px(target), "cap": None}
 
 
 def plan_from_us(plan_path):
@@ -436,7 +436,7 @@ def size_for_us(entry, stop, account=None, risk_scale=1.0):
     # ★ 全修④：名义上限守卫。risk_ps 极小时 qty 会爆表（盘前 low≈cur 已由
     #   auto_plan_us 的 NOISE_ATR 下限堵住，这里是第二道防线，防止外部显式
     #   --entry/--stop 传入过窄止损）。上限 = 账户总额 / 入场价（全现金、不融资）。
-    max_qty = max(1, int(float(account) / entry)) if entry > 0 else 1
+    max_qty = int(float(account) / entry) if entry > 0 else 0
     qty_cap_hit = qty > max_qty
     if qty_cap_hit:
         qty = max_qty
@@ -882,7 +882,7 @@ def partial_session_tape(minutes, pre=None):
 
     只看传入的 bar，后面的低点进不来。day_low_final 恒为 False：
     这段低点不是收盘低点，不能用来取消一张还没碰到的浅档。
-    没有成交量时，VWAP 用各根均价（没有均价就用收盘）的简单平均。
+    没有成交量时不编一个均价冒充 VWAP。
     """
     rows = []
     for m in minutes or []:
@@ -899,7 +899,6 @@ def partial_session_tape(minutes, pre=None):
     lows = []
     weighted = 0.0
     weight = 0.0
-    plain = []
     for m in rows:
         lv = _num(m.get("l"))
         if lv is None:
@@ -911,16 +910,11 @@ def partial_session_tape(minutes, pre=None):
             px = _num(m.get("c"))
         if px is None:
             continue
-        plain.append(px)
         vol = _num(m.get("v")) or 0.0
         if vol > 0:
             weighted += px * vol
             weight += vol
-    vwap = None
-    if weight > 0:
-        vwap = weighted / weight
-    elif plain:
-        vwap = sum(plain) / float(len(plain))
+    vwap = weighted / weight if weight > 0 else None
     price = _num(rows[-1].get("c"))
     day_low = min(lows) if lows else None
     return {
@@ -1697,8 +1691,13 @@ def decide_us(day, summary, entry, stop, target, cap=None, atr=None,
             price, target, day_low, atr, vwap=vwap_hang,
             plan_entry=entry, plan_stop=plan_stop_orig, pre=pre)
         if second and second.get("action") == "能买":
+            if cap is not None and price > float(cap) + 1e-9:
+                return _reject("现价 %.2f 高于显式买入上限 %.2f，第二买点不得越过。"
+                               % (price, float(cap)))
             stop = second["stop"]
             buy_cap = second.get("cap")
+            if cap is not None:
+                buy_cap = float(cap) if buy_cap is None else min(float(buy_cap), float(cap))
             rr = second["rr"]
             out["stop"] = stop
             out["cap"] = buy_cap
