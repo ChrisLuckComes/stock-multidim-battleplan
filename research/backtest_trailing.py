@@ -317,72 +317,108 @@ def run(args):
     for T in dates:
         br[T] = breadth_frac(T)
 
+    # ★ 历史截点的宽基按「当日及之前」切片喂给 market_regime（原在线接口只回最近 65 根，
+    #   回测里各截点恒 up、闸门形同虚设）。指数日线由 research/backfill_index_bars.py 落库。
+    from gates import market_regime as MR
+    from screener import bao_store as store
+    _orig_fetch = MR.fetch_index_bars
+    _asof = [None]
+    _idx_mem = {}
+
+    def _hist_fetch(code, n=65):
+        bars = _idx_mem.get(code)
+        if bars is None:
+            bars = store.load_bars(conn, code, n=2000)
+            _idx_mem[code] = bars
+            if not bars:
+                print("⚠ 宽基 %s 库内无数据（先跑 research/backfill_index_bars.py）"
+                      % code, flush=True)
+        sub = [b for b in bars if _asof[0] is None or b["d"] <= _asof[0]]
+        return sub[-n:] if n else sub
+
+    if args.regime:
+        MR.fetch_index_bars = _hist_fetch
     rows = []
     errs = Counter()
     t0 = time.perf_counter()
-    for ci, code in enumerate(codes):
-        bars = BT.load_bars(conn, code)
-        if len(bars) < BT.MIN_BARS + args.horizon + 1:
-            errs["bars_too_short"] += 1
-            continue
-        dmap = {b["d"]: i for i, b in enumerate(bars)}
-        for T in dates:
-            i = dmap.get(T)
-            if i is None or i + 1 < BT.MIN_BARS:
-                errs["no_bar_at_T"] += 1
+    try:
+        for ci, code in enumerate(codes):
+            bars = BT.load_bars(conn, code)
+            if len(bars) < BT.MIN_BARS + args.horizon + 1:
+                errs["bars_too_short"] += 1
                 continue
-            future = bars[i + 1:i + 1 + args.horizon]
-            if len(future) < args.horizon:
-                errs["no_future"] += 1
-                continue
-            rec, plan, ctx = BT.predict(bars[:i + 1], code, R, BA,
-                                          market_regime_enabled=args.regime)
-            if ctx.get("err"):
-                errs[ctx["err"]] += 1
-                continue
-            mode = (plan or {}).get("mode") or ctx.get("mode") or "?"
-            row = {"code": code, "T": T, "mode": mode,
-                   "breadth": br.get(T),
-                   "plan_recommend": bool((plan or {}).get("recommend")),
-                   "blocked": (plan or {}).get("execution_block") or None}
-            if rec is None or rec.get("entry") is None:
-                row["status"] = "no_rec"
+            dmap = {b["d"]: i for i, b in enumerate(bars)}
+            for T in dates:
+                i = dmap.get(T)
+                if i is None or i + 1 < BT.MIN_BARS:
+                    errs["no_bar_at_T"] += 1
+                    continue
+                future = bars[i + 1:i + 1 + args.horizon]
+                if len(future) < args.horizon:
+                    errs["no_future"] += 1
+                    continue
+                _asof[0] = T
+                rec, plan, ctx = BT.predict(bars[:i + 1], code, R, BA,
+                                              market_regime_enabled=args.regime)
+                if ctx.get("err"):
+                    errs[ctx["err"]] += 1
+                    continue
+                mkt = (plan or {}).get("market_regime") or {}
+                # ⚑ 战法身份取两个闸门改写前的原名：regime 先于 lifecycle，
+                #   regime 已点名则它保留原始战法；否则 lifecycle 会留 mode_before_lifecycle。
+                mode = ((plan or {}).get("mode_before_regime")
+                        or (plan or {}).get("mode_before_lifecycle")
+                        or (plan or {}).get("mode") or ctx.get("mode") or "?")
+                row = {"code": code, "T": T, "mode": mode,
+                       "breadth": br.get(T),
+                       "broad_state": mkt.get("broad_state"),
+                       "broad_index": mkt.get("broad_index"),
+                       "mkt_leader": mkt.get("leader"),
+                       "mkt_exempt": mkt.get("exempt"),
+                       "regime_veto": bool((plan or {}).get("market_regime_veto")),
+                       "lifecycle_veto": bool((plan or {}).get("ma_lifecycle_veto")),
+                       "plan_recommend": bool((plan or {}).get("recommend")),
+                       "blocked": (plan or {}).get("execution_block") or None}
+                if rec is None or rec.get("entry") is None:
+                    row["status"] = "no_rec"
+                    rows.append(row)
+                    continue
+                z = (plan or {}).get("buy_zone") or {}
+                _ss = z.get("struct_stop")
+                _hs = z.get("hard_stop")
+                try:
+                    if not BA._breakout_hard_applies(z, rec.get("entry")):
+                        _hs = None
+                except Exception:
+                    pass
+                fixed = simulate_fixed(rec, future, ctx, struct_stop=_ss, hard_stop=_hs)
+                trail = simulate_trail(
+                    rec, future, ctx, trail_atr=args.trail_atr, be_r=args.be_r,
+                    partial_t1=args.partial_t1, partial_t2=args.partial_t2,
+                    struct_stop=_ss, hard_stop=_hs)
+                row.update(fixed)
+                row["r_fixed"] = fixed.get("r")
+                row["status_fixed"] = fixed.get("status")
+                row["r_trail"] = trail.get("r")
+                row["status_trail"] = trail.get("status")
+                row["hit_t1"] = trail.get("hit_t1")
+                row["hit_t2"] = trail.get("hit_t2")
+                row["partial_r"] = trail.get("partial_r")
+                row["entry"] = rec.get("entry")
+                row["pred_r1"] = rec.get("r1")
+                row["risk_atr"] = rec.get("risk_atr")
+                row["need_pct"] = rec.get("need_pct")
+                row["t1_used"] = rec.get("t1_used")
+                row["stop"] = rec.get("stop")
+                row["r"] = fixed.get("r") if fixed.get("r") is not None else None
+                # 统一状态用 fixed 的；trail 状态单独存在 status_trail
                 rows.append(row)
-                continue
-            z = (plan or {}).get("buy_zone") or {}
-            _ss = z.get("struct_stop")
-            _hs = z.get("hard_stop")
-            try:
-                if not BA._breakout_hard_applies(z, rec.get("entry")):
-                    _hs = None
-            except Exception:
-                pass
-            fixed = simulate_fixed(rec, future, ctx, struct_stop=_ss, hard_stop=_hs)
-            trail = simulate_trail(
-                rec, future, ctx, trail_atr=args.trail_atr, be_r=args.be_r,
-                partial_t1=args.partial_t1, partial_t2=args.partial_t2,
-                struct_stop=_ss, hard_stop=_hs)
-            row.update(fixed)
-            row["r_fixed"] = fixed.get("r")
-            row["status_fixed"] = fixed.get("status")
-            row["r_trail"] = trail.get("r")
-            row["status_trail"] = trail.get("status")
-            row["hit_t1"] = trail.get("hit_t1")
-            row["hit_t2"] = trail.get("hit_t2")
-            row["partial_r"] = trail.get("partial_r")
-            row["entry"] = rec.get("entry")
-            row["pred_r1"] = rec.get("r1")
-            row["risk_atr"] = rec.get("risk_atr")
-            row["need_pct"] = rec.get("need_pct")
-            row["t1_used"] = rec.get("t1_used")
-            row["stop"] = rec.get("stop")
-            row["r"] = fixed.get("r") if fixed.get("r") is not None else None
-            # 统一状态用 fixed 的；trail 状态单独存在 status_trail
-            rows.append(row)
-        if (ci + 1) % 50 == 0:
-            print("  ...%d/%d 只，%.1fs，信号 %d" % (
-                ci + 1, len(codes), time.perf_counter() - t0, len(rows)))
-    conn.close()
+            if (ci + 1) % 50 == 0:
+                print("  ...%d/%d 只，%.1fs，信号 %d" % (
+                    ci + 1, len(codes), time.perf_counter() - t0, len(rows)))
+    finally:
+        MR.fetch_index_bars = _orig_fetch
+        conn.close()
     return summarize(rows, errs, args, br, dates)
 
 
@@ -498,6 +534,70 @@ def summarize(rows, errs, args, br, dates):
         "trail": _stat(allowed, "当前放行", "r_trail", "status_trail"),
     }
     out["date_cluster"] = _date_cluster(tactics, br)
+    # ★ 市场状态闸门历史复核（需 regime ON）：状态分布、被拦/放行实际表现、按状态分桶
+    if args.regime:
+        st_cnt = Counter()
+        st_by_date = defaultdict(Counter)
+        for r in rows:
+            s = r.get("broad_state") or "unknown"
+            st_cnt[s] += 1
+            st_by_date[r["T"]][s] += 1
+        out["regime_states"] = {
+            "rows": dict(st_cnt),
+            "dates_majority": {d: c.most_common(2) for d, c in st_by_date.items()},
+        }
+        vetoed = [r for r in tactics if r.get("regime_veto")]
+        kept = [r for r in tactics if not r.get("regime_veto")]
+        out["regime_veto"] = {
+            "vetoed": {
+                "fixed": _stat(vetoed, "被regime拦", "r_fixed"),
+                "trail": _stat(vetoed, "被regime拦", "r_trail", "status_trail"),
+            },
+            "kept": {
+                "fixed": _stat(kept, "未被regime拦", "r_fixed"),
+                "trail": _stat(kept, "未被regime拦", "r_trail", "status_trail"),
+            },
+            "by_mode": {},
+        }
+        for m in TACTICS:
+            sub = [r for r in tactics if r["mode"] == m and r.get("broad_state")]
+            if not sub:
+                continue
+            out["regime_veto"]["by_mode"][m] = _group(
+                sub, lambda r: ("拦" if r.get("regime_veto") else "放"),
+                "regime", rkey="r_trail", skey="status_trail")
+        out["by_broad_state_trail"] = {}
+        for m in TACTICS:
+            sub = [r for r in tactics if r["mode"] == m and r.get("broad_state")]
+            if not sub:
+                continue
+            out["by_broad_state_trail"][m] = _group(
+                sub, lambda r: r.get("broad_state"), "状态",
+                rkey="r_trail", skey="status_trail")
+        # 逐日聚类比较「被拦 vs 放行」均值差（治少数权重股/单日主导）
+        by_d = defaultdict(lambda: {"v": [], "k": []})
+        for r in tactics:
+            if r.get("r_trail") is None:
+                continue
+            by_d[r["T"]]["v" if r.get("regime_veto") else "k"].append(r["r_trail"])
+        diff_dates = {}
+        for d, g in by_d.items():
+            if g["v"] and g["k"]:
+                diff_dates[d] = (sum(g["v"]) / len(g["v"]) - sum(g["k"]) / len(g["k"]),
+                                 len(g["v"]), len(g["k"]))
+        if len(diff_dates) >= 2:
+            import statistics
+            xs = [v[0] for v in diff_dates.values()]
+            mu = sum(xs) / len(xs)
+            sd = statistics.pstdev(xs)
+            se = sd / (len(xs) ** 0.5) if sd > 0 else 0.0
+            out["regime_veto"]["date_diff"] = {
+                "dates": len(xs),
+                "neg_dates": sum(1 for x in xs if x < 0),
+                "mean_diff_r": round(mu, 4),
+                "t": round(mu / se, 2) if se > 0 else None,
+                "note": "mean(被拦) - mean(放行) 的逐日均值；<0 表示闸门拦掉的确实更差",
+            }
     return out
 
 
