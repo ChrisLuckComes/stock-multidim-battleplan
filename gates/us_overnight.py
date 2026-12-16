@@ -293,6 +293,18 @@ def resolve_night_quote(symbol, fallback_price, now_utc=None, fetcher=None):
                 note=q.get("note") or "夜盘无实时报价")
 
 
+def _flat_zero_tape(mins):
+    """每根都是同一个价、且没有成交量。这种序列不能当成当前会话报价。"""
+    if not mins:
+        return False
+    for m in mins:
+        if float(m.get("v") or 0) != 0:
+            return False
+        if not (m.get("o") == m.get("h") == m.get("l") == m.get("c")):
+            return False
+    return True
+
+
 def apply_night_quote(day, symbol, allow=True, resolver=None, now_utc=None):
     """在 `load_us_day` 返回的分时结构上打标 + 追加最后一根参考价分钟。
 
@@ -308,8 +320,12 @@ def apply_night_quote(day, symbol, allow=True, resolver=None, now_utc=None):
     fallback = float(mins[-1]["c"])
     if not allow or not is_overnight(now_utc):
         day["night_quote"] = None
-        day["quote_fresh"] = True
-        day["quote_note"] = ""
+        if _flat_zero_tape(mins):
+            day["quote_fresh"] = False
+            day["quote_note"] = "分时只有一个价且没有成交量，不能当成当前会话报价"
+        else:
+            day["quote_fresh"] = True
+            day["quote_note"] = ""
         return day
     fn = resolver or resolve_night_quote
     q = fn(symbol, fallback, now_utc=now_utc)

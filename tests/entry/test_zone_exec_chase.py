@@ -48,20 +48,14 @@ def _plan(lo=95.0, hi=102.0, hard=90.0, t1=110.0, mode="platform_break",
 
 
 # ------------------------------------------------------------------ A 授权
-def test_capped_zone_gets_next_day_chase():
-    """cap < hi ⇒ 生成次日追价授权：锚 = min(hi, 前收×1.02)、半仓、止损收紧。"""
-    p = _plan()                      # cap = (110+1.5×90)/2.5 = 98 < hi 102
+def test_capped_zone_does_not_invent_a_tighter_stop():
+    """买区上沿不够 1.5R 时只收窄可执行带，不倒推一个更紧的止损去授权追价。"""
+    p = _plan()
     out = attach_zone_exec(p, _bars(100.0), 2.0)
     z = out["buy_zone"]
-    ch = z.get("next_day_chase") or {}
-    assert ch, "capped 的买区必须拿到追价授权（否则次日 ③ 档退回 0 股等回踩）"
-    assert ch["limit"] == pytest.approx(min(102.0, 102.0)), "锚 = min(买区上沿, 前收×1.02)"
-    assert ch["size_ratio"] == 0.5, "追价档只给半仓"
-    assert ch["stop"] < ch["limit"], "止损必须落在授权价之下"
-    assert ch["stop"] > 90.0 - 1e-9, "止损不得比原硬止损更宽"
-    assert ch["valid_for"] == "仅次日"
+    assert not z.get("next_day_chase")
     assert z["exec_lo"] == pytest.approx(95.0)
-    assert z["exec_hi"] == pytest.approx(98.0), "可执行上沿是买区与1.5R上限的较低者"
+    assert z["exec_hi"] == pytest.approx(98.0)
 
 
 def test_cap_above_hi_needs_no_chase():

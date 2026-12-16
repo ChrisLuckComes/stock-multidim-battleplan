@@ -100,7 +100,7 @@ def _cn_atr14(code, bars=None):
     return None
 
 
-def _cn_resistance(code, cur, a):
+def _cn_resistance(code, cur, a, bars=None, session_date=None):
     """日线结构阻力（A 股自动计划目标锚，2026-11-06）。
 
     取前 AUTO_RESIST_DAYS 日（10/20/60/120）最高价中「高于现价且距离 ≥1×ATR」的
@@ -111,14 +111,20 @@ def _cn_resistance(code, cur, a):
     返回 (target, label)；取不到日线返回 (None, "")，由调用方退化到 ATR 倍数。
     """
     try:
-        import bars_source as BS
-        prefix = "sh" if str(code)[0] in "69" else "sz"
-        bars, _src, _notes = BS.ash_bars(prefix, code, n=max(AUTO_RESIST_DAYS) + 10)
+        if bars is None:
+            import bars_source as BS
+            prefix = "sh" if str(code)[0] in "69" else "sz"
+            bars, _src, _notes = BS.ash_bars(prefix, code, n=max(AUTO_RESIST_DAYS) + 10)
         if not bars or len(bars) < 15:
             return None, ""
-        # ★ 末根可能是今日未收盘 bar —— 结构阻力只认已完成交易日，否则会拿「今天的
-        #   最高价」当阻力，等于自己挡自己（与「收盘价确认」同源错误）。
-        prev = bars[:-1] if len(bars) > 15 else bars
+        # 未给会话日时，末根按数据源惯例是当日未收盘，丢掉。
+        # 给了会话日时，只丢掉日期等于这一会话的末根；已完成的昨日高点留下。
+        prev = list(bars)
+        if len(prev) > 15:
+            last_d = str(prev[-1].get("d") or "")[:10]
+            drop_last = session_date is None or last_d == str(session_date)[:10]
+            if drop_last:
+                prev = prev[:-1]
         # ★ 跨复权段截断（2026-11-11，敏芯 688286 实测）：bars_source 给的是**不复权**
         #   日线，除权日之前的高价与当前价不是同一基准。688286 于 2026-07-02 除权
         #   （收 133.33 → 85.77），不截断时「前120日高」取到除权前的 138.07，而同段
@@ -147,12 +153,12 @@ def _cn_resistance(code, cur, a):
         if cands:
             best = min(cands, key=lambda x: x[0])
             return round_px(best[0]), best[1]
-        return round_px(cur + AUTO_VACUUM_ATR * a), "创%d日新高·真空" % max(AUTO_RESIST_DAYS)
+        return round_px(cur + AUTO_VACUUM_ATR * a), "创%d日新高·真空" % len(highs)
     except Exception:
         return None, ""
 
 
-def auto_plan_cn(minutes, code, pre, atr=None):
+def auto_plan_cn(minutes, code, pre, atr=None, session_date=None):
     """无 --plan / 无 --entry 时的自动计划：entry=现价，stop=近 AUTO_LOW_N 分低点，
     target=**日线结构阻力**（前 10/20/60/120 日高中距现价 ≥1×ATR 的最近一档；
     创 120 日新高时退化为 现价 + 2×ATR）。
@@ -202,7 +208,10 @@ def auto_plan_cn(minutes, code, pre, atr=None):
     #   对「日线多日形成的前高」不成立；而涨停价把 R 变成 ATR 的倒数 ——
     #   ATR 越大 ⇒ 止损越宽 ⇒ R 越低 ⇒ 强票被判弱、弱票被判强（洪都 vs 焦点实测反向）。
     #   取不到日线时退化涨停价兜底，保证 target 不丢。
-    target, _tag = _cn_resistance(code, cur, a)
+    if session_date:
+        target, _tag = _cn_resistance(code, cur, a, session_date=session_date)
+    else:
+        target, _tag = _cn_resistance(code, cur, a)
     if target is None or target <= cur * 1.002:
         target = limit_up_price(pre, code)
         _tag = "涨停价·兜底"
@@ -1524,6 +1533,8 @@ def channels_for_session(code, day, account=None, bars_override=None):
     else:
         bars, _src, _notes = BS.ash_bars(prefix, str(code), n=80)
         _CHANNEL_BARS_CACHE[_key] = bars
+    if date:
+        bars = [b for b in (bars or []) if str(b.get("d") or "")[:10] <= date]
     if not bars or len(bars) < 20:
         return {"action": None, "source": None, "why": "日线不足"}
     if date and str(bars[-1].get("d") or "")[:10] == date:
@@ -1535,6 +1546,10 @@ def channels_for_session(code, day, account=None, bars_override=None):
     atr_v = R.atr14(basis)
     prev = basis[-1]["c"]
     res = P.eval_ash_intraday(mins5, code, atr_v, prev, basis, account=account)
+    act = (res or {}).get("action") if isinstance(res, dict) else None
+    last_px = float(mins5[-1]["c"]) if mins5 else None
+    if act and last_px is not None and act.get("stop") is not None and last_px <= float(act["stop"]):
+        res = {"action": None, "source": None, "why": "通道触发后现价已到止损，旧动作作废"}
     if isinstance(res, dict):
         res["channel_basis_date"] = str(basis[-1].get("d") or "")[:10]
     return res
@@ -1616,7 +1631,8 @@ def main(argv=None):
     else:
         # 纯代码自动计划（对齐美股 us_session_decide）：无 --plan / 无 --entry 时
         # entry=现价，stop=近 N 分低点，target=近 N 分高点，cap 留空交 decide 算。
-        ap_plan = auto_plan_cn(day["minutes"], args.code, day.get("pre"), atr=atr_v)
+        ap_plan = auto_plan_cn(day["minutes"], args.code, day.get("pre"), atr=atr_v,
+                               session_date=day.get("date"))
         entry, stop, target, cap = (ap_plan["entry"], ap_plan["stop"],
                                     ap_plan["target"], ap_plan["cap"])
         plan_src = ("自动计划(无--plan)：entry=现价 %.2f，stop=近%d分低点/≥%g×ATR %.2f，"

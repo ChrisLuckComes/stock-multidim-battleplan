@@ -312,15 +312,21 @@ def analyze_one(item, cfg):
     # 持仓
     pos = item.get("pos")
     if pos:
-        qty, cost, stop = pos["qty"], pos["cost"], pos["stop"]
-        r["pnl"] = round((spot - cost) * qty, 2)
-        r["pnl_pct"] = round((spot / cost - 1) * 100, 2)
-        r["pnl_amt_pct"] = round((spot - cost) * qty / acct * 100, 2)
-        r["stop_dist"] = round(spot - stop, 2)
-        r["stop_dist_pct"] = round((spot / stop - 1) * 100, 2)
-        r["stop_broken"] = bool(spot < stop)
-        r["amp_today"] = round(bars2[-1]["h"] - bars2[-1]["l"], 2)
-        r["stop_inside_noise"] = bool(r["amp_today"] and r["stop_dist"] < r["amp_today"])
+        qty, cost, stop = pos.get("qty"), pos.get("cost"), pos.get("stop")
+        if not (qty and cost and stop):
+            r["pos_missing"] = [k for k in ("qty", "cost", "stop")
+                                if pos.get(k) in (None, "", 0)]
+        else:
+            r["pnl"] = round((spot - cost) * qty, 2)
+            r["pnl_pct"] = round((spot / cost - 1) * 100, 2)
+            r["pnl_amt_pct"] = round((spot - cost) * qty / acct * 100, 2)
+            r["stop_dist"] = round(spot - stop, 2)
+            r["stop_dist_pct"] = round((spot / stop - 1) * 100, 2)
+            low = bars2[-1]["l"]
+            r["stop_broken"] = bool(spot < stop)
+            r["stop_ambiguous"] = bool(low <= stop <= spot)
+            r["amp_today"] = round(bars2[-1]["h"] - low, 2)
+            r["stop_inside_noise"] = bool(r["amp_today"] and r["stop_dist"] < r["amp_today"])
     return r
 
 
@@ -374,12 +380,15 @@ def rpad(s, width):
 def render(cfg, rows, watch_rows, senti, idx, manual, src_stat=None, snap_info=None):
     L = []
     today = next((r["date"] for r in rows if r.get("date")), "?")
-    holds = [r for r in rows if r.get("pos") and not r.get("err")]
+    holds_all = [r for r in rows if r.get("pos")]
+    holds = [r for r in holds_all if not r.get("err")]
+    failed_holds = [r for r in holds_all if r.get("err")]
     acct = us_account(cfg)
     rp = us_risk_pct(cfg)
     L.append("=" * 96)
     L.append(f"美股股池复盘 · {today} 收盘   ｜   交易候选 {len(rows)} 只 · "
-             f"观察位 {len(watch_rows)} 只 · 持仓 {len(holds)} 只")
+             f"观察位 {len(watch_rows)} 只 · 持仓 {len(holds_all)} 只"
+             f"（成功 {len(holds)} / 异常 {len(failed_holds)}）")
     L.append(f"账户 ${acct:,.2f}   单笔风险预算 {rp}% = ${acct * rp / 100:,.2f}"
              f"   跨财报预算 {GAP_BUDGET_PCT}% = ${acct * GAP_BUDGET_PCT / 100:,.2f}")
     if src_stat:
@@ -421,11 +430,21 @@ def render(cfg, rows, watch_rows, senti, idx, manual, src_stat=None, snap_info=N
     # 二、持仓
     L.append("")
     L.append("【二】持仓 —— 今天破止损了吗")
-    if not holds:
+    for r in failed_holds:
+        L.append(f"  {r['name']:<16} 取价失败：{r.get('err')}（仍在持仓清单）")
+    if not holds and not failed_holds:
         L.append("  无持仓（当前美股空仓 = 敞口 0）")
     for r in holds:
         p = r["pos"]
-        mark = "✖ 收盘破止损·按纪律卖出" if r.get("stop_broken") else "○ 未破"
+        if r.get("pos_missing") or r.get("stop_dist") is None:
+            L.append(f"  {r['name']:<16} 持仓缺 {','.join(r.get('pos_missing') or ['止损'])}（仍在清单）")
+            continue
+        if r.get("stop_broken"):
+            mark = "✖ 收盘破止损·按纪律卖出"
+        elif r.get("stop_ambiguous"):
+            mark = "盘中曾到止损，收盘守住，不能判未破"
+        else:
+            mark = "○ 未破"
         noise = "  ⚠止损距现价 < 当日振幅（噪声带）" if r.get("stop_inside_noise") else ""
         L.append(f"  {r['name']:<16} {p['qty']}股@{p['cost']:.2f}  收 {fmt(r['spot'])}  "
                  f"{r['chg_pct']:+.2f}%")

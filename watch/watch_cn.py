@@ -240,7 +240,10 @@ def analyze_one(item):
         r["pnl_amt_pct"] = round((spot - cost) * q / account_denom() * 100, 2)
         r["stop_dist"] = round(spot - stop, 2)
         r["stop_dist_pct"] = round((spot / stop - 1) * 100, 2)
+        low = bars2[-1]["l"]
         r["stop_broken"] = bool(spot < stop)
+        r["stop_touched"] = bool(low <= stop)
+        r["stop_ambiguous"] = bool(low <= stop <= spot)
         r["amp_today"] = round(bars2[-1]["h"] - bars2[-1]["l"], 2)
         r["stop_inside_noise"] = bool(r["amp_today"] and r["stop_dist"] < r["amp_today"])
     return r
@@ -297,11 +300,14 @@ def account_denom():
 def render(cfg, rows, senti, idx, src_stat=None, snap_info=None):
     L = []
     today = next((r["date"] for r in rows if r.get("date")), "?")
-    holds = [r for r in rows if r.get("pos") and not r.get("err")]
+    holds_all = [r for r in rows if r.get("pos")]
+    holds = [r for r in holds_all if not r.get("err")]
+    failed_holds = [r for r in holds_all if r.get("err")]
     c = _AC.cfg()
     acct = c["ash_total"]
     L.append("=" * 92)
-    L.append(f"A股股池复盘 · {today} 收盘   ｜   池内 {len(rows)} 只 · 持仓 {len(holds)} 只")
+    L.append(f"A股股池复盘 · {today} 收盘   ｜   池内 {len(rows)} 只 · 持仓 {len(holds_all)} 只"
+             f"（成功 {len(holds)} / 异常 {len(failed_holds)}）")
     L.append(f"仓位额度 ¥{acct:,} = 主力 {c['ash_primary']:,} + 后备 {c['ash_reserve']:,}"
              f"（单笔硬顶 {c['ash_single_abs']:,}）"
              + (f"   可用现金 ¥{c['ash_cash']:,.0f}" if c["ash_cash"] else ""))
@@ -334,7 +340,9 @@ def render(cfg, rows, senti, idx, src_stat=None, snap_info=None):
     # 二、持仓
     L.append("")
     L.append("【二】持仓 —— 今天破止损了吗")
-    if not holds:
+    for r in failed_holds:
+        L.append(f"  {r['name']:<8} 取价失败：{r.get('err')}（仍在持仓清单）")
+    if not holds and not failed_holds:
         L.append("  无持仓")
     for r in holds:
         p = r["pos"]
@@ -347,14 +355,23 @@ def render(cfg, rows, senti, idx, src_stat=None, snap_info=None):
             continue
         L.append(f"  {r['name']:<8} {p['qty']}股@{p['cost']:.2f}  收 {fmt(r['spot'])}  "
                  f"{r['chg_pct']:+.2f}%")
-        L.append(f"      浮盈亏 {r['pnl']:+,.2f}（{r['pnl_pct']:+.2f}% 账户 {r['pnl_amt_pct']:+.2f}%）"
-                 + (f"   │ 止损 {p['stop']:.2f}（{p.get('stop_exec', '收盘破')}）"
-                    f" 距 {r['stop_dist']:+.2f} = {r['stop_dist_pct']:+.2f}%"
-                    + ("  ✖ 收盘破止损·按纪律卖出" if r.get("stop_broken") else "  ○ 未破")
-                    + ("  ⚠止损距现价 < 当日振幅（噪声带）" if r.get("stop_inside_noise") else "")
-                    if p.get("stop") and r.get("stop_dist") is not None
-                    else f"   │ ⚠ 缺 stop（缺 {','.join(miss or [])}）—— 生死线未定义，"
-                         f"**禁止在无止损状态下继续持有**，请补后复跑"))
+        if r.get("stop_broken"):
+            stop_mark = "  ✖ 收盘破止损·按纪律卖出"
+        elif r.get("stop_ambiguous"):
+            stop_mark = "  盘中曾到止损，收盘守住，不能判未破"
+        else:
+            stop_mark = "  ○ 未破"
+        if r.get("stop_inside_noise"):
+            stop_mark += "  ⚠止损距现价 < 当日振幅（噪声带）"
+        if p.get("stop") and r.get("stop_dist") is not None:
+            line = (f"      浮盈亏 {r['pnl']:+,.2f}（{r['pnl_pct']:+.2f}% 账户 {r['pnl_amt_pct']:+.2f}%）"
+                    f"   │ 止损 {p['stop']:.2f}（{p.get('stop_exec', '收盘破')}）"
+                    f" 距 {r['stop_dist']:+.2f} = {r['stop_dist_pct']:+.2f}%{stop_mark}")
+        else:
+            line = (f"      浮盈亏 {r['pnl']:+,.2f}（{r['pnl_pct']:+.2f}% 账户 {r['pnl_amt_pct']:+.2f}%）"
+                    f"   │ ⚠ 缺 stop（缺 {','.join(miss or [])}）—— 生死线未定义，"
+                    f"**禁止在无止损状态下继续持有**，请补后复跑")
+        L.append(line)
         if r.get("flag"):
             L.append(f"      ⚑ {r['flag']}")
         eng = r.get("struct_stop")

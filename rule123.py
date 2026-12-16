@@ -3199,16 +3199,6 @@ def attach_zone_exec(plan, bars, atr_v):
     tradable_hi = min(float(hi), max(float(lo), float(cap)))
     z["exec_lo"] = round(float(lo), 2)
     z["exec_hi"] = round(tradable_hi, 2)
-    anchor = min(float(hi), round(float(last_c) * (1.0 + ZONE_CHASE_GAP), 2))
-    cstop = max(float(hard), round(anchor - (float(t1) - anchor) / RR_GATE, 2))
-    if anchor > cap + 1e-9 and cstop < anchor - 1e-9:
-        z["next_day_chase"] = make_chase(
-            anchor, cstop, "买区内 R 不足·追价授权",
-            (f"买区上沿 {round(float(hi), 2)} 处 R 不足（R≥{RR_GATE} 只能挂到 "
-             f"{round(cap, 2)}）⇒ 次日开盘 ≤{anchor} 可**半仓**执行，"
-             f"止损收紧到 {cstop}；只此一天，不成交即作废"),
-            (bars[-1]["d"] if bars else None))
-        plan["zone_chase_note"] = z["next_day_chase"]["note"]
     return plan
 
 

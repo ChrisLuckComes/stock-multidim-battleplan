@@ -1849,7 +1849,8 @@ def build_entry_gate(a, n):
         from gates.entry_gate import judge as _judge
         # ⚑ 老罗 2026-12-04：RS 全局降为排序参考、不作硬闸 ⇒ 报告层也传 rs_hard=False，
         #   与扫描层同口径。RS 后排只在「板块内 RS 排位」卡片里标注，不再否决开仓。
-        g = _judge(rs, wy, _life, rs_hard=False)
+        g = _judge(rs, wy, _life, rs_hard=False,
+                   mode=(a.get("plan") or {}).get("mode"))
     except Exception:                            # noqa: BLE001
         g = {"verdict": "unknown", "fails": [], "oks": [],
              "unk": ["开仓闸门判定异常（gates.entry_gate 不可用）"],

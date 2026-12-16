@@ -68,6 +68,26 @@ def load_pool(path=None):
     return list(DEFAULT_POOL)
 
 
+def _bounce_rejected(last, cands):
+    """反抽必须先摸到价、再收回去。只摸到不算拒绝。没有反抽候选时返回 None。"""
+    if not last:
+        return None
+    high = last.get("h")
+    close = last.get("c")
+    if high is None or close is None:
+        return None
+    saw = False
+    for name, entry, _stop in cands or []:
+        if "反抽" not in str(name) or entry is None:
+            continue
+        saw = True
+        if float(high) + 1e-9 >= float(entry) and float(close) < float(entry) - 1e-9:
+            return True
+    if saw:
+        return False
+    return None
+
+
 def one_card(sym, pairs, allow_night=True):
     """单票决策卡。返回 dict（任何异常都收敛成 error 字段，不中断整屏）。
 
@@ -123,7 +143,7 @@ def one_card(sym, pairs, allow_night=True):
         deep = {"cur": cur, "cur_pct": cur_pct,
                 "trig_px": trig_px, "trig_pct": trig_pct,
                 "stop_ref": prev_low5,
-                "note": "已跌 %.1f%%（≥%.0f%%）⇒ 反抽到 %.1f%%（%.2f）就进"
+                "note": "已跌 %.1f%%（≥%.0f%%）⇒ 反抽到 %.1f%%（%.2f）后等拒绝，触及不是进场"
                         % (cur_pct, DEEP_D, trig_pct, trig_px)}
     chase = []
     if ctx and ctx.get("alive") and prev_low5:
@@ -181,6 +201,8 @@ def one_card(sym, pairs, allow_night=True):
         "ctx_age": (ctx or {}).get("age_bars"),
         "ctx_grade": grade, "ctx_score": score,
         "ctx_alive": bool((ctx or {}).get("alive")),
+        "levels_estimated": bool(pl.get("levels_estimated")),
+        "bounce_rejected": _bounce_rejected(last, main_cands),
         "signal": None, "etf": None,
     }
     if sig:
@@ -227,7 +249,11 @@ def one_card(sym, pairs, allow_night=True):
         try:
             eb, _s, _m = R.bars_from_us(etf_code)
             etf_ref = eb[-1]["c"]
-            card["etf"] = {"code": etf_code, "lev": lev, "ref": etf_ref}
+            und_day = str(last.get("d") or "")[:10]
+            etf_day = str(eb[-1].get("d") or "")[:10]
+            card["etf"] = {"code": etf_code, "lev": lev, "ref": etf_ref,
+                           "ref_date": etf_day, "und_date": und_day,
+                           "quote_basis": bool(etf_ref) and bool(und_day) and und_day == etf_day}
             if sig:
                 ref = lv["last_close"]
                 card["etf"].update({
@@ -312,6 +338,10 @@ def _verdict(c):
         return "不推荐", "无反向ETF映射 ⇒ 无法落地（只做反向ETF）"
     if etf.get("error"):
         return "不推荐", "反向ETF无同基准报价，不能用正股价格代替"
+    if etf.get("quote_basis") is False:
+        return "不推荐", "反向ETF与正股不是同一交易日的报价，不能换算后执行"
+    if c.get("levels_estimated"):
+        return "不推荐", "结构位来自百分比估计，不是已验证的摆动高低点"
     # ── 排序器：背景年龄（越新越好，只分档不否决；用**当前**背景年龄，信号年龄仅兜底）──
     #   ⚑ 必须用当前背景年龄（波段已成立的时长），不能用信号当时的年龄——
     #     信号是 30+ 天前发的，不等于现在"早"，否则会把老波段误判成"优先"。
@@ -345,6 +375,18 @@ def _verdict(c):
         at_gate = bool(gate and close is not None and close >= gate[0][1])
     if not at_gate:
         tier += "·等到位"
+    elif c.get("bounce_rejected") is False:
+        continuation_ready = False
+        for x in ok_cands:
+            name = str(x.get("name") or "")
+            entry = x.get("entry")
+            if "反抽" in name or entry is None or close is None:
+                continue
+            if close + 1e-9 >= float(entry):
+                continuation_ready = True
+                break
+        if not continuation_ready:
+            tier += "·等拒绝"
     # ── 旁证提示（不否决）──
     tips = []
     rp = c.get("risk_pct")

@@ -89,7 +89,7 @@ def _roll_ma(closes, n):
     return out
 
 
-def _hst_resist(hs):
+def _hst_resist(hs, asof_i=None):
     """头肩顶提供的顶部结构阻力（常量，随形态而定）。"""
     rs = []
     if not hs.get("detected"):
@@ -100,6 +100,8 @@ def _hst_resist(hs):
                      ("头肩顶左肩", "left_shoulder")]:
         v = hs.get(key)
         if isinstance(v, (list, tuple)) and len(v) == 2:
+            if asof_i is not None and isinstance(v[0], int) and v[0] > asof_i:
+                continue
             rs.append((lbl, v[1]))
     return rs
 
@@ -118,7 +120,7 @@ def build_resists(bars, i, ma20_series, lv, hs):
         pl = plan_levels(trunc, anchor, STRUCT_STOP_ATR)
         if pl.get("r1") is not None:
             resists.append(("结构阻力R1", pl["r1"]))
-    resists += _hst_resist(hs)
+    resists += _hst_resist(hs, i)
     return resists, (pl if len(trunc) >= 21 else None)
 
 
@@ -256,8 +258,9 @@ def scan_reversal_kline(bars, from_date=None, lv=None, hs=None, atr=None,
         lv = levels_from_bars(bars)
     if atr is None:
         atr = lv["atr14"]
-    if hs is None:
-        hs = detect_head_shoulders_top(bars, ma50=lv.get("ma50"))
+    hs_given = hs
+    hs_now = hs if hs is not None else detect_head_shoulders_top(
+        bars, ma50=lv.get("ma50"))
     closes = [b["c"] for b in bars]
     ma20_series = _roll_ma(closes, 20)
     mets = _metrics(bars)
@@ -273,8 +276,13 @@ def scan_reversal_kline(bars, from_date=None, lv=None, hs=None, atr=None,
     _ctx_cache = {}
     _last_entry_i = -99
     for i in range(max(21, start), n):
-        resists, _ = build_resists(bars, i, ma20_series, lv, hs)
-        r = detect_reversal_kline(bars, i, mets, ma20_series, resists, atr)
+        prefix = bars[:i + 1]
+        atr_i = R.atr14(prefix) if len(prefix) >= 15 else atr
+        if not mets[i]["is_bear"]:
+            continue
+        hs_i = hs_given if hs_given is not None else detect_head_shoulders_top(prefix)
+        resists, _ = build_resists(bars, i, ma20_series, lv, hs_i)
+        r = detect_reversal_kline(bars, i, mets, ma20_series, resists, atr_i)
         if r is None or not r["passed"]:
             continue
         # ── 趋势闸门（仅 T0头肩顶战法组合层）：不破 MA20 一律不做空 ──
@@ -290,7 +298,7 @@ def scan_reversal_kline(bars, from_date=None, lv=None, hs=None, atr=None,
             _ctx_cache[i] = bearish_context(bars[:i + 1])
         ctx = _ctx_cache[i]
         bg_age = (i - ctx["start_i"]) if ctx else None
-        if ctx_only and (ctx is None or bg_age is None or bg_age < 0):
+        if ctx_only and (ctx is None or not ctx.get("alive") or bg_age is None or bg_age < 0):
             suppressed += 1
             continue
         if max_bg_age is not None and (bg_age is None or bg_age > max_bg_age):
@@ -308,7 +316,7 @@ def scan_reversal_kline(bars, from_date=None, lv=None, hs=None, atr=None,
             suppressed += 1
             continue
         # 目标 = 信号入场价下方最近结构支撑（截断到信号日，无未来函数）
-        _, s_lows = structural_levels(bars[:i + 1])
+        s_lows, _highs = structural_levels(bars[:i + 1])
         sup_below = sorted([px for (_, px) in s_lows if px < r["entry"]], reverse=True)
         t1 = sup_below[0] if sup_below else r["entry"] * 0.95
         r["target"] = t1
@@ -323,7 +331,7 @@ def scan_reversal_kline(bars, from_date=None, lv=None, hs=None, atr=None,
             r["rr_capped"] = True
         signals.append(r)
         _last_entry_i = i
-    return signals, hs, suppressed
+    return signals, hs_now, suppressed
 
 
 def fmt_reversal(signals, bars, sort_by_ctx=False):

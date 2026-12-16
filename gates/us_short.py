@@ -230,13 +230,15 @@ def warnings_for(entry, stop, t1, atr):
     return ws
 
 
-def position_rows(entry, stop, t1, t2, account, risk_pct):
+def position_rows(entry, stop, t1, t2, account, risk_pct, cash=None):
     """给定入场/止损 → 股数、最大亏损、目标到手。entry 为正股价差口径。"""
     per = stop - entry
-    if per <= 0:
+    if per <= 0 or not entry:
         return None
     budget = account * risk_pct / 100.0
     qty = int(budget // per)
+    if cash is not None:
+        qty = min(qty, max(0, int(float(cash) / float(entry))))
     return {
         "qty": qty,
         "per_risk": per,
@@ -284,7 +286,9 @@ def plan_levels(bars, anchor, stop_atr=STRUCT_STOP_ATR, entry=None, stop=None, l
     t2 = sup_below[1] if len(sup_below) > 1 else t1 * 0.95
     s_broken = sup_above[0] if sup_above else anchor * 1.03    # 破位区(止损参考/反抽阻力)
     r1 = res_above[0] if res_above else anchor * 1.03          # 最近阻力
-    broken = bool(sup_above) and anchor < s_broken             # 已跌破结构支撑 = 破位模式
+    broken = bool(sup_above) and anchor < s_broken
+    t1_estimated = not sup_below
+    stop_estimated = (broken and not sup_above) or ((not broken) and not res_above)
     stop_lvl = s_broken if broken else r1                      # 破位看破位区；反抽看阻力
     struct_stop = stop_lvl + stop_atr * atr
     # ⚑ 2026-10-10：入场价高于结构锚（如 MU 1055 > R1 1036.13）时结构腿本就失效
@@ -307,7 +311,8 @@ def plan_levels(bars, anchor, stop_atr=STRUCT_STOP_ATR, entry=None, stop=None, l
         st = max(st, entry + NOISE_ATR * atr)
     return dict(lv=lv, atr=atr, lows=lows, highs=highs, t1=t1, t2=t2,
                 s_broken=s_broken, r1=r1, broken=broken,
-                stop=st, stop_raw=struct_stop, fallback=fallback)
+                stop=st, stop_raw=struct_stop, fallback=fallback,
+                levels_estimated=bool(t1_estimated or stop_estimated))
 
 
 def main():
@@ -455,8 +460,9 @@ def main():
         _cands.append((f"反抽R1({R1:.2f})不过空", R1, _cs(R1)))
     # 主 RR / 门槛 / 临界表一律 T1 口径；T2/R2 同源展示，不得用远目标凑过 1.5R。
     # 改前候选把「目标」写成 T2、RR 却按 T1 算，展示与门槛不是同一个价。
-    for name, e, cs in (
-            (name, e, max(cs, _p["stop"])) for name, e, cs in _cands):
+    for name, e, cs in _cands:
+        if name.startswith("破位延续"):
+            cs = max(cs, _p["stop"])
         obj = short_objectives(e, cs, t1, t2)
         noise = (cs - e) < NOISE_ATR * atr
         tag = "  ⚠ 噪声带（止损距离 <0.25×ATR，假赔率）" if noise else ""

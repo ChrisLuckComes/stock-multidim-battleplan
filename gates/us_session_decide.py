@@ -146,6 +146,19 @@ def fetch_intraday(symbol, ndays=1, retries=3):
     raise RuntimeError("东财分钟线取数失败：%s" % last_err)
 
 
+def _atr14(rows):
+    if len(rows) < 2:
+        return None
+    trs = []
+    for i in range(1, len(rows)):
+        h, l, pc = rows[i]["h"], rows[i]["l"], rows[i - 1]["c"]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    a = sum(trs[:14]) / 14.0
+    for x in trs[14:]:
+        a = (a * 13 + x) / 14.0
+    return a
+
+
 def fetch_daily_stats(symbol, n=330):
     """sina 美股日线算 MA5/10/20 + ATR14 + 昨收。返回 dict。"""
     sym = symbol.upper()
@@ -453,8 +466,8 @@ def size_for_us(entry, stop, account=None, risk_scale=1.0):
                      % (qty, float(account))) if qty_cap_hit else ""}
 
 
-def resolve_cap_us(entry, stop, target, cap, pre, atr):
-    """美股买入上限：R≥1.5 闸 与 显式 cap 取严；显式 cap 优先。
+def resolve_cap_us(entry, stop, target, cap, pre, atr, rr_min=None):
+    """美股买入上限：该档实际 R 门槛与显式 cap 取严；显式 cap 优先。
 
     ★ 老罗 2026-10-13 纠偏：美股**不再有「不追高线(pre+2ATR)」**这道闸——
     美股拉升是直线，pre+2ATR 会把「刚起涨」也挡掉，等于「禁了追高」让人买不进；
@@ -464,7 +477,8 @@ def resolve_cap_us(entry, stop, target, cap, pre, atr):
     if cap is not None:
         cands.append(float(cap))
     if target is not None:
-        cands.append(max_entry_for_rr(RR_QUALIFIED, float(target), float(stop)))
+        need = RR_QUALIFIED if rr_min is None else float(rr_min)
+        cands.append(max_entry_for_rr(need, float(target), float(stop)))
     return min(cands) if cands else None
 
 
@@ -1334,7 +1348,8 @@ def hang_already_tested(day_low, entry, plan_stop, atr):
 
 
 def evaluate_session_second_look(price, target, day_low, atr, vwap=None,
-                                 plan_entry=None, plan_stop=None, pre=None):
+                                 plan_entry=None, plan_stop=None, pre=None,
+                                 rr_min=None):
     """挂单已测后的贴均价第二买点。目标必须是原计划 T1，不另编远目标。"""
     p, t, low = _num(price), _num(target), _num(day_low)
     if p is None or t is None or low is None:
@@ -1370,14 +1385,15 @@ def evaluate_session_second_look(price, target, day_low, atr, vwap=None,
                     % (low, ent_txt, p, v)),
         }
     rr = long_rr(p, t, sess_stop)
-    cap = resolve_cap_us(p, sess_stop, t, None, pre, atr)
-    if rr is None or rr < RR_QUALIFIED:
+    need = RR_QUALIFIED if rr_min is None else float(rr_min)
+    cap = resolve_cap_us(p, sess_stop, t, None, pre, atr, rr_min=need)
+    if rr is None or rr < need:
         rr_txt = "%.2f" % rr if rr is not None else "—"
         return {
             "action": "不买", "stop": sess_stop, "rr": rr, "cap": cap,
             "why": ("计划挂单已触及（日内低点 %.2f），不再等 %s；"
                     "贴均价第二买点相对日内止损 %.2f、目标 %.2f，R %s 不足 %.1f。"
-                    % (low, ent_txt, sess_stop, t, rr_txt, RR_QUALIFIED)),
+                    % (low, ent_txt, sess_stop, t, rr_txt, need)),
         }
     return {
         "action": "能买", "stop": sess_stop, "rr": rr, "cap": cap,
@@ -1487,8 +1503,12 @@ def decide_us(day, summary, entry, stop, target, cap=None, atr=None,
     #   structure_plan 的 sea_sky 来自 rule123.targets()；auto_plan 无此字段 ⇒ False。
     _sp_sea = structure_plan.get("sea_sky") if isinstance(structure_plan, dict) else False
     sea_sky = bool(_sp_sea) and target is None
+    _strong_struct = bool((struct or {}).get("ok")) or bool((rally or {}).get("ok"))
+    _hard_stop_ok = stop is not None and price > stop
+    _trial_eligible = bool(strong_mode and _strong_struct and _hard_stop_ok)
+    rr_min_eff = TRIAL_RR if _trial_eligible else MIN_RR
 
-    buy_cap = resolve_cap_us(entry, stop, target, cap, pre, atr)
+    buy_cap = resolve_cap_us(entry, stop, target, cap, pre, atr, rr_min=rr_min_eff)
     if chase_hit:
         # ★ 深度 review 二次修 P0：改前 `max(buy_cap, limit)` 一次性掀翻
         #   resolve_cap_us 的「显式 cap + R≥1.5 闸」取严 ⇒ 授权变成无条件越权下单
@@ -1502,7 +1522,8 @@ def decide_us(day, summary, entry, stop, target, cap=None, atr=None,
         buy_cap = round_px(min(_combined)) if _combined else _lim_cap
         cap_tightest = min(
             [(k, v) for k, v in (("显式cap", float(cap) if cap is not None else None),
-                                 ("R闸", resolve_cap_us(entry, stop, target, None, pre, atr)),
+                                 ("R闸", resolve_cap_us(entry, stop, target, None, pre, atr,
+                                                         rr_min=rr_min_eff)),
                                  ("追价授权limit", _lim_cap)) if v is not None],
             key=lambda kv: kv[1])[0]
     else:
@@ -1510,17 +1531,10 @@ def decide_us(day, summary, entry, stop, target, cap=None, atr=None,
     rr = long_rr(price, target, stop) if target is not None else None
     rr_at_entry = long_rr(entry, target, stop) if target is not None else None
 
-    # rally/struct 已在上方（dynamic_structure 之前）算好，此处不重复取数。
+    # rally/struct 与试错门槛已在买入上限之前算好。
     shape = trend_shape(minutes)
     burst = volume_burst(minutes)
     chase = chase_risk(minutes)
-
-    # ★ 三件套②③ 诊断字段：提前到 out 初始化前算，前置闸拒绝时也能看到模式状态。
-    #   豁免硬前提：强势结构 + 硬止损在位（小仓由预算上限天然保证，见 R 闸段注释）。
-    _strong_struct = bool((struct or {}).get("ok")) or bool((rally or {}).get("ok"))
-    _hard_stop_ok = stop is not None and price > stop
-    _trial_eligible = bool(strong_mode and _strong_struct and _hard_stop_ok)
-    rr_min_eff = TRIAL_RR if _trial_eligible else MIN_RR
 
     out = {
         "code": day.get("code"), "name": day.get("name"), "date": day.get("date"),
@@ -1575,6 +1589,10 @@ def decide_us(day, summary, entry, stop, target, cap=None, atr=None,
         return _reject("夜盘无实时报价（%s）⇒ 本次不出可执行买单；"
                        "配置 TIINGO_TOKEN 或等 04:00 ET 盘前再判。"
                        % (quote_note or "数据陈旧"))
+    if minutes and all(
+            float(m.get("v") or 0) == 0 and m.get("o") == m.get("h") == m.get("l") == m.get("c")
+            for m in minutes):
+        return _reject("分时只有一个价且没有成交量，不能当成当前会话信号")
 
     # ★ ATR 延伸闸（atr_extension · 2026-11-06）：≥7×ATR 高于 MA50 ⇒ 禁开新多。
     #   价位与延伸倍数必须可见。不是做空信号；不替代破位/反抽 + RR。
@@ -1689,7 +1707,8 @@ def decide_us(day, summary, entry, stop, target, cap=None, atr=None,
         out["hang_tested_low"] = day_low
         second = evaluate_session_second_look(
             price, target, day_low, atr, vwap=vwap_hang,
-            plan_entry=entry, plan_stop=plan_stop_orig, pre=pre)
+            plan_entry=entry, plan_stop=plan_stop_orig, pre=pre,
+            rr_min=rr_min_eff)
         if second and second.get("action") == "能买":
             if cap is not None and price > float(cap) + 1e-9:
                 return _reject("现价 %.2f 高于显式买入上限 %.2f，第二买点不得越过。"
@@ -1987,6 +2006,11 @@ def main(argv=None):
         stats = None
         try:
             stats = fetch_daily_stats(symbol)
+            if args.asof_date and stats and stats.get("bars"):
+                stats["bars"] = [b for b in stats["bars"]
+                                 if str(b.get("d") or "")[:10] <= args.asof_date]
+                if stats["bars"] and args.atr is None:
+                    stats["atr"] = _atr14(stats["bars"])
         except Exception:
             stats = None
         atr = args.atr if args.atr is not None else (stats["atr"] if stats else None)
@@ -2022,11 +2046,11 @@ def main(argv=None):
         plan_src = "显式参数"
     else:
         ap_plan = auto_plan_us(day["minutes"], atr, day.get("pre"))
-        entry, stop, target, cap = (ap_plan["entry"], ap_plan["stop"],
-                                    ap_plan["target"], ap_plan["cap"])
+        entry, stop, target = ap_plan["entry"], ap_plan["stop"], ap_plan["target"]
+        cap = args.cap if args.cap is not None else ap_plan["cap"]
+        tgt_txt = "无近高目标" if target is None else "%.2f" % target
         plan_src = ("自动计划(无--plan)：entry=现价 %.2f，stop=近%d分低点 %.2f，"
-                    "target=近%d分高点 %.2f" % (entry, AUTO_LOW_N, stop,
-                                                AUTO_HIGH_N, target))
+                    "target=%s" % (entry, AUTO_LOW_N, stop, tgt_txt))
 
     if entry is None or stop is None:
         print("无法解析 entry/stop（计划文件缺字段且未给 --entry/--stop）")

@@ -380,6 +380,16 @@ def entry_candidates(bars, plan, probe_out, atr_v, odds_from_probe=None):
     return uniq
 
 
+def _next_wall(wall_list, above):
+    """T2 取目标上方的下一档墙，不拿整段最高价当第二目标。"""
+    if not wall_list or above is None:
+        return None
+    for px in wall_list:
+        if px > float(above) + 1e-9:
+            return px
+    return None
+
+
 def odds_matrix(entries, anchors, atr_v, t1, t2, last_c, walls=None,
                 engine_t1=None):
     """全档赔率枚举。返回按 R→t1 降序的列表（已剔除纸面档）。
@@ -436,7 +446,7 @@ def odds_matrix(entries, anchors, atr_v, t1, t2, last_c, walls=None,
             #   改前只在「新口径」分支认它且绕开 need=buy+0.5ATR ⇒ 追高档 R 凭空消失。
             if _et1 is not None and atr_v and _et1 >= buy + 0.5 * atr_v:
                 tgt1 = _et1
-                tgt2 = (wall_list[-1] if wall_list else t2)
+                tgt2 = _next_wall(wall_list, tgt1) if wall_list else t2
                 basis1 = "引擎targets.t1（已过RR闸）"
             elif wall_list is None:                     # 旧口径（兼容既有测试 / 无墙数据）
                 tgt1 = t1 if t1 else t2
@@ -446,7 +456,7 @@ def odds_matrix(entries, anchors, atr_v, t1, t2, last_c, walls=None,
             else:                                       # 新口径：按本档买价求墙
                 need = buy + 0.5 * atr_v if atr_v else buy
                 tgt1 = next((p for p in wall_list if p >= need), None)
-                tgt2 = wall_list[-1] if wall_list else None
+                tgt2 = _next_wall(wall_list, tgt1)
                 if tgt1 is None:
                     basis1 = "海阔天空·不设目标"
                 elif t1 and abs(tgt1 - t1) < max(0.01, atr_v * 0.05):
@@ -604,6 +614,18 @@ def sizing_stop_of(rec, z):
     return stop, "矩阵结构止损（%s）" % (rec.get("stop_name") or "锚")
 
 
+def _executable_r(rec, z):
+    """用执行止损重算 R。算不出就返回 None，调用方不得把它当成已通过。"""
+    entry = rec.get("entry")
+    t1 = rec.get("t1_used")
+    stop, _basis = sizing_stop_of(rec, z)
+    if not isinstance(entry, (int, float)) or not isinstance(t1, (int, float)):
+        return None
+    if not isinstance(stop, (int, float)) or entry <= stop:
+        return None
+    return (float(t1) - float(entry)) / (float(entry) - float(stop))
+
+
 def single_cap_with_cash(account, cash=None):
     """单笔金额上限 = **min(单笔绝对额硬顶, 真实可用现金)**（2026-09-22 修）。
 
@@ -673,25 +695,30 @@ def pick_recommend(rows, z, us=False, bars=None, no_chase=False):
 
 
 def _attain_rate(r, bars):
-    """达成率估计（0~1）：低吸档「需跌多少才能到」越浅越易达。
+    """达成率估计（0~1）：到价概率，不是胜率。
 
-    ★ 2026-10-11 用户定：最佳推荐档不能只看赔率，必须叠加达成率。
-    优先用历史触达率 limit_touch_rate（真实回测），拿不到则按 need_pct 启发式
-    （需跌幅度：每多跌 ~8% 达成率趋近 0）。
+    低吸用历史「次日最低碰到」或「需跌」启发式。
+    向上突破不能借用次日低点模型，需涨越多，到价概率越低。
     """
     e = r.get("entry")
-    if bars and e is not None:
+    npct = r.get("need_pct")
+    upward = isinstance(npct, (int, float)) and npct > 0
+    if bars and e is not None and not upward:
         try:
             t = limit_touch_rate(bars, e)
         except Exception:
             t = None
         if t and isinstance(t.get("pct"), (int, float)):
             return max(0.0, min(1.0, t["pct"] / 100.0)), "历史触达率%d%%" % t["pct"]
-    npct = r.get("need_pct")
     if isinstance(npct, (int, float)):
-        a = 1.0 + npct / 8.0  # need_pct=0→1.0；=-8%→0
+        if upward:
+            a = 1.0 - npct / 8.0
+            label = "启发式(需涨%.1f%%)" % npct
+        else:
+            a = 1.0 + npct / 8.0
+            label = "启发式(需跌%.1f%%)" % npct
         a = max(0.03, min(1.0, a))
-        return a, "启发式(需跌%.1f%%)" % npct
+        return a, label
     return 0.5, "未知"
 
 
@@ -776,8 +803,11 @@ def _pick_recommend_cn(rows, z, bars=None, no_chase=False):
     no_chase = bool(no_chase)
     struct_stop = z.get("struct_stop")
     zone_hi = z.get("primary_hi")
+    zone_lo = z.get("primary_lo")
     hard_stop = z.get("hard_stop")
     exec_stop = exec_stop_of(z, bars)  # ★ 往下加缓冲的执行止损
+    breakout_zone = z.get("mode") in (
+        "platform_break", "w_bottom_break", "flag_tl_break", "downtrend_tl_break")
 
     def _feas(pool):
         out = []
@@ -798,6 +828,8 @@ def _pick_recommend_cn(rows, z, bars=None, no_chase=False):
                 continue
             if zone_hi is not None and r["entry"] > zone_hi:
                 continue
+            if breakout_zone and zone_lo is not None and r["entry"] < zone_lo:
+                continue
             # ★ 深度 review P0 修（2026-11-05）：薄止损（<0.35×ATR）是真「假赔率」——
             #   容不下日内波动必被毛刺扫掉（回测：薄止损组扫损 79.1%、PF 0.699）。
             #   与 _top 处 tight 兜底（>=0.35）口径统一：薄止损档不许靠 R 排序上位。
@@ -810,6 +842,9 @@ def _pick_recommend_cn(rows, z, bars=None, no_chase=False):
             #   止损距买价 >1.5×ATR 已不是「止损」而是「腰斩保护」，不入推荐档候选。
             #   ⚑ 与薄止损闸门（<0.35×ATR）配对，两头都堵：薄了必被扫、宽了配不出预算。
             if r["risk_atr"] > 1.5:
+                continue
+            exr = _executable_r(r, z)
+            if exr is not None and exr < MIN_RR:
                 continue
             # ★ 2026-10-11 放宽：原 -4.0% 硬剔除会误删「最近均线回踩」档
             #   （如 301449 滚动MA5=42.83 需跌 -4.6%）；改为软因子交由达成率×赔率联合排序
@@ -1000,13 +1035,21 @@ def _pick_recommend_us(rows, z, bars=None):
     ★ 2026-09-27 修：同 CN，优先在「止损 = 引擎结构止损」的口径里挑。
     """
     struct_stop = z.get("struct_stop")
+    zone_lo = z.get("primary_lo")
+    breakout_zone = z.get("mode") in (
+        "platform_break", "w_bottom_break", "flag_tl_break", "downtrend_tl_break")
 
     def _split(pool):
         chase, pull = [], []
         for r in pool:
             if r.get("r1") is None or r["r1"] < MIN_RR:
                 continue
+            exr = _executable_r(r, z)
+            if exr is not None and exr < MIN_RR:
+                continue
             if struct_stop is not None and r["entry"] <= struct_stop:
+                continue
+            if breakout_zone and zone_lo is not None and r["entry"] < zone_lo:
                 continue
             if r.get("risk_atr") is None or r["risk_atr"] < MIN_RISK_ATR:
                 continue
@@ -1737,6 +1780,13 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
             _cap = single_cap_with_cash(account, cash)
             rec["qty"] = P.ash_lots(account, rec["entry"], _sz_stop, code,
                                     cap_amt=_cap)
+        scale = (plan or {}).get("size_scale_lifecycle")
+        if isinstance(scale, (int, float)) and 0 < float(scale) < 1 and rec.get("qty"):
+            scaled = int(rec["qty"] * float(scale))
+            if not is_us:
+                scaled = P.ash_round_qty(scaled, code)
+            rec["qty"] = scaled or 0
+            rec["size_scale_applied"] = float(scale)
         rec["amount"] = _f((rec["qty"] or 0) * rec["entry"], 0)
         rec["pct_account"] = _f(rec["amount"] / account * 100, 1) if account else None
         rec["cash"] = cash
