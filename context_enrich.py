@@ -203,7 +203,7 @@ def fetch_catalysts(code, lookback_days=45):
 
 # ───────────────────────── 5 扫雷 ─────────────────────────
 
-def fetch_minesweep(code, days=180, max_pages=3):
+def fetch_minesweep(code, days=180, max_pages=3, today=None):
     """公告标题扫雷 → minesweep（list[str]）。
 
     数据源：minesweep.fetch_index（东财公告索引，不拉正文，快）。
@@ -217,7 +217,9 @@ def fetch_minesweep(code, days=180, max_pages=3):
         return _empty("failed", e, "eastmoney/announcements + minesweep.PATTERNS")
     if not idx:
         return _empty("empty", "公告索引无返回", "eastmoney/announcements")
-    cutoff = (dt.date.today() - dt.timedelta(days=days)).isoformat()
+    # today 可注入（测试钉时钟用）：默认取系统日期，行为不变。
+    _today = dt.date.fromisoformat(str(today)[:10]) if today else dt.date.today()
+    cutoff = (_today - dt.timedelta(days=days)).isoformat()
     win = [x for x in idx if str(x[0]) >= cutoff]
     hit_by_cat = {}
     for day, title, _ac in win:

@@ -1,14 +1,29 @@
 # -*- coding: utf-8 -*-
-"""A 股宽度，以及按 2026 本地回放降级自动主推。
+"""按本地回放停掉负期望战法的自动主推（形态仍保留）。
 
-宽度 = 非 ST 股票里，收盘站上自己 20 日均线的比例。只读 data/screener.db。
-库没有、样本不足、查询失败都返回 None，调用方不得据此否决。
+★ 2026-12-16 复核（老罗要求：盈亏比按**移动止盈退出**重算，不追求胜率，看总赚钱是否大于总亏钱）。
+  脚本 research/backtest_trailing.py：
+  800 只 × 60 截点（2025-06 ~ 2026-10）× T+1..T+20，两档止损（结构腿收盘口径 +
+  硬止损腿盘中口径），移动止盈 = 达 t1/t2 各减半 + 2×ATR 跟踪 + 浮盈 1R 止损上移成本，
+  扣往返 0.20%。同批推荐档 21344 条：
 
-回放（400 只、2026 年 5 个强宽度日对 5 个弱宽度日、成交后最多 6 根、扣 0.20%）：
-  宽度 ≥ 60% 时，下降趋势线突破和均线收复的成交均值为正。
-  沿线回踩、平台突破、牛旗在强、弱两种日子里都是负的。
-  宽度 < 60% 时，上面两种赚钱的战法也转负。
-形态仍保留，只停自动主推。
+    战法                 n      fixed avgR  trail avgR  trail 日期 t
+    line_pullback      5338    -0.190      -0.193        -1.94
+    platform_break      760    -0.297      -0.337        -0.91
+    flag_tl_break       401    -0.147      -0.292        +0.62
+    w_bottom_break      269    -0.359      -0.491        -3.10
+    downtrend_tl_break 1555    -0.207      -0.186        -2.43
+    ma_reclaim_break    418    -0.425      -0.441        -4.33
+    ma_bull_align       140    -0.236      -0.188        -1.22
+    impulse_pause        90    +0.004      -0.162        -0.61
+    meteor_pit           36    +0.257      +0.246        +0.57  （样本太小，未停）
+
+  ⚑ 旧版「宽度 ≥60% 时 downtrend_tl_break / ma_reclaim_break 转正、<60% 全停」的口径
+    **不成立**：同一样本里日度均值与宽度的相关系数 |r| ≤ 0.12（全为噪声），
+    且 ma_reclaim_break（-0.44R，t=-4.33）是全场最差之一却被旧闸门在强宽度日放行。
+    故宽度分档放行整条删除，改为一律停主推（判据只看回放期望，不看当日宽度）。
+
+宽度（非 ST 股票收盘站上自己 MA20 的比例）保留为诊断读数，不再参与闸门。
 """
 import os
 import sqlite3
@@ -18,11 +33,12 @@ DB = os.path.join(ROOT, "data", "screener.db")
 STRONG = 0.60
 _CACHE = {}
 
-PAUSE_ALWAYS = ("line_pullback", "platform_break", "flag_tl_break")
-PAUSE_UNLESS_STRONG = ("ma_reclaim_break", "downtrend_tl_break")
+PAUSE_ALWAYS = ("line_pullback", "platform_break", "flag_tl_break",
+                "downtrend_tl_break", "ma_reclaim_break")
+PAUSE_UNLESS_STRONG = ()      # ★ 2026-12-16：宽度分档无依据，已清空
 
 _ALWAYS_WHY = (
-    "自动主推暂停：2026本地回放里，强宽度日和弱宽度日的成交都是负期望。"
+    "自动主推暂停：按移动止盈退出的本地回放是负期望（总亏大于总赚）。"
     "形态仍保留，不删除。"
 )
 _WEAK_WHY = (

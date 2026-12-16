@@ -139,19 +139,17 @@ def test_breakout_primary_does_not_pick_below_zone():
 
 
 def test_losing_modes_stay_visible_but_are_not_auto_buys():
+    """2026-12-16 按移动止盈回测更新：负期望的 5 个战法一律停自动主推（不再按宽度分档）。"""
     from gates.ash_breadth import apply_tactic_payoff_gate
-    line = apply_tactic_payoff_gate(
-        {"mode": "line_pullback", "recommend": True, "note": ""}, "2026-08-12")
-    assert line["mode"] == "line_pullback"
-    assert line["recommend"] is False
-    assert line["execution_block"]
-    flag = apply_tactic_payoff_gate(
-        {"mode": "flag_tl_break", "recommend": True}, "2026-08-12")
-    assert flag["recommend"] is False
-    strong = apply_tactic_payoff_gate(
-        {"mode": "downtrend_tl_break", "recommend": True}, "2026-08-12")
-    weak = apply_tactic_payoff_gate(
-        {"mode": "ma_reclaim_break", "recommend": True}, "2026-07-23")
-    assert strong["recommend"] is True
-    assert weak["recommend"] is False
-    assert weak["mode"] == "ma_reclaim_break"
+    for mode in ("line_pullback", "platform_break", "flag_tl_break",
+                 "downtrend_tl_break", "ma_reclaim_break"):
+        out = apply_tactic_payoff_gate(
+            {"mode": mode, "recommend": True, "note": ""}, "2026-08-12")
+        assert out["mode"] == mode
+        assert out["recommend"] is False
+        assert out["execution_block"]
+    # 未入暂停名单的战法（样本太小/未达负期望）仍放行；强弱宽度不再影响结论
+    for mode in ("meteor_pit", "ma_bull_align", "impulse_pause"):
+        assert apply_tactic_payoff_gate(
+            {"mode": mode, "recommend": True, "note": ""},
+            "2026-07-23")["recommend"] is True

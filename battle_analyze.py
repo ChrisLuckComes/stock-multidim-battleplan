@@ -615,15 +615,25 @@ def sizing_stop_of(rec, z):
 
 
 def _executable_r(rec, z):
-    """用执行止损重算 R。算不出就返回 None，调用方不得把它当成已通过。"""
+    """用策略结构失效位重算 R。算不出就返回 None，调用方不得把它当成已通过。
+
+    ★ 2026-12-16 修（601208 实测）：分母只能用「结构失效位」（交易真正走人的那条线），
+      不能用 sizing_stop_of —— 那是**仓位分母**，故意取了更宽的成本兜底/缓冲腿。
+      混用后果：5% 成本兜底把账面 R 2.06 压到 0.82，line_pullback 推荐档成片被剔
+      （60 只抽样里 odds_recommend 空值 40→15），与「R 门槛锚定结构失效位、
+      缓冲带只用于 qty」的既有口径相反（见 _pick_recommend_cn 的 2026-10-29 注释）。
+      矩阵档自己的止损若更紧（高于结构位）就先触发它 ⇒ 取两条里较高的那条。
+    """
     entry = rec.get("entry")
     t1 = rec.get("t1_used")
-    stop, _basis = sizing_stop_of(rec, z)
     if not isinstance(entry, (int, float)) or not isinstance(t1, (int, float)):
         return None
-    if not isinstance(stop, (int, float)) or entry <= stop:
+    cands = [v for v in (rec.get("stop"), z.get("struct_stop"))
+             if isinstance(v, (int, float)) and v < entry]
+    if not cands:
         return None
-    return (float(t1) - float(entry)) / (float(entry) - float(stop))
+    stop = max(cands)
+    return (float(t1) - float(entry)) / (float(entry) - stop)
 
 
 def single_cap_with_cash(account, cash=None):

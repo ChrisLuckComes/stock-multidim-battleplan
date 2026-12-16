@@ -68,7 +68,7 @@ class TestMinesweep:
                ("2026-10-28", "关于计提资产减值准备的公告", "A2"),
                ("2026-01-01", "关于减持的公告", "A3")]  # 超 180 天窗口外（相对 2026-11-18）
         monkeypatch.setattr(MS, "fetch_index", lambda code, max_pages=4: idx)
-        r = CE.fetch_minesweep("000034", days=30)
+        r = CE.fetch_minesweep("000034", days=30, today="2026-11-18")
         assert r["status"] == "ok"
         assert r["hits"].get("担保") == 1
         assert any("担保" in x for x in r["minesweep"])

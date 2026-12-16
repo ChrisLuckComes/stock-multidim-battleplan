@@ -1700,22 +1700,10 @@ def main(argv=None):
         except Exception as e:
             ch = {"action": None, "source": None, "why": "通道取数失败：%s" % e}
         d = apply_channel_handoff(d, ch, account=args.account)
-    session_date = str(day.get("date") or "")[:10]
-    if session_date:
-        try:
-            from gates.ash_breadth import STRONG, breadth_frac
-            frac = breadth_frac(session_date)
-        except Exception:
-            frac = None
-        if frac is not None:
-            d["ash_breadth"] = frac
-        if frac is not None and frac < STRONG and d.get("action") == "能买":
-            d["action"] = "不买"
-            d["limit_buy"] = None
-            d["size"] = None
-            d["reason"] = (
-                "全市场收盘站上MA20的比例 %.0f%%，低于60%%。"
-                "这个宽度下新开主推是亏的，今天不发买单。" % (frac * 100.0))
+    # ★ 2026-12-16 删去「全市场宽度<60% 一律不买」的盘中闸：60 截点移动止盈回测里
+    #   宽度与各战法日度均值相关 |r|≤0.12（噪声），且弱宽度并不更差；该闸还会把
+    #   未被暂停的战法（流星砸坑等）与显式计划一并拦掉。战法级暂停由 rule123 的
+    #   apply_tactic_payoff_gate 管，盘中只按四要件判（AGENTS.md §1b）。
     # ★ 均线生命周期方向主闸（老罗 2026-12-01：日线+周线双确认，冲突以新规则为主）
     #   挂在 decide() 出口而非核心函数，不改现有回归结构；样本不足/异常 ⇒ 放行。
     if not getattr(args, "no_lifecycle", False):

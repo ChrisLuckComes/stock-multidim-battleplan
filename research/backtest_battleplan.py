@@ -72,11 +72,16 @@ def pick_dates(all_dates, n_dates, horizon):
 
 # ─────────────────────────── 预测 ───────────────────────────
 
-def predict(b, code, R, BA):
-    """复现 battle_analyze 主流程的推荐档；返回 (rec, plan, ctx) 或 (None, ...)。"""
+def predict(b, code, R, BA, market_regime_enabled=False):
+    """复现 battle_analyze 主流程的推荐档；返回 (rec, plan, ctx) 或 (None, ...)。
+
+    market_regime_enabled：默认 False（历史口径不变）；主引擎现役口径
+    （rule123.evaluate）是 True，backtest_trailing.py 默认按现役口径打开。
+    """
     try:
         ev, b2, meta = R.build_ev(b, ticker=code)
-        plan = R.plan_entry(b2, ev, sym=code, market_regime_enabled=False)
+        plan = R.plan_entry(b2, ev, sym=code,
+                            market_regime_enabled=market_regime_enabled)
     except Exception as e:
         return None, None, {"err": "plan_entry:%s" % type(e).__name__}
     if not plan or not isinstance(plan, dict):
