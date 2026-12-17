@@ -127,12 +127,27 @@ def test_day_range_parser():
     eq(FM._nasdaq_day_range("MRVL"), None, "空 rows → None（不抛）")
 
 
+def test_us_trading_session_status_alias():
+    print("\n[5] marketStatus='U.S. Trading Session'（2026-12-17 Nasdaq 改报）→ 等同 Open")
+    patch(status="U.S. Trading Session")
+    q = FM.fetch_us_nasdaq("MRVL")
+    eq(q["prev_close"], 257.38, "昨收仍取末根已收盘 bar（不是 bars[-2] 的 244.25）")
+    eq(q["high"], 264.25, "今日最高")
+    eq(q["low"], 254.0, "今日最低")
+    eq(q["ohlc_basis"], "today", "口径标记")
+    from gates.us_session_decide import us_session_is_live
+    eq(us_session_is_live("U.S. Trading Session"), True, "us_session_is_live 认新枚举")
+    eq(us_session_is_live("Open"), True, "us_session_is_live 旧值照旧")
+    eq(us_session_is_live("Closed"), False, "Closed 不是 live")
+
+
 def main():
     try:
         test_intraday_uses_today_range()
         test_intraday_range_unavailable_must_not_lie()
         test_closed_session_keeps_last_bar()
         test_day_range_parser()
+        test_us_trading_session_status_alias()
     finally:
         FM._nasdaq_json, FM.nasdaq_bars = _ORIG_JSON, _ORIG_BARS
     print("\n" + "=" * 60)

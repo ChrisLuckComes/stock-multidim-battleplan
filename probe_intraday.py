@@ -2241,7 +2241,7 @@ def probe_us(sym, account=None, min_scale=5, until=None, date=None,
     sess = meta.get("session") or ""
     if sess:
         s = sess.lower()
-        phase = "pre" if "pre" in s else ("open" if "open" in s else "closed")
+        phase = "pre" if "pre" in s else ("open" if ("open" in s or "trading session" in s) else "closed")
 
     # 盘中：先把今日未收盘 bar 并入再定结构。原实现只按昨收算 —— 突破当天
     # 模式/买区整体滞后一天（INTC 2026-09-17 已破 107.57，买区却还是 99.45~104.03

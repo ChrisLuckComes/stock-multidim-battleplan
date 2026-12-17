@@ -887,8 +887,9 @@ def _stamp_hang(sel, basis, dip, hang_stop, retargeted):
 
 
 def us_session_is_live(session):
-    """Nasdaq marketStatus 含 open 才算常规盘进行中。盘前不并日 K。"""
-    return "open" in str(session or "").strip().lower()
+    """常规盘进行中：Nasdaq marketStatus 含 "open"，或 2026-12-17 起改报的 "U.S. Trading Session"。"""
+    s = str(session or "").strip().lower()
+    return "open" in s or "trading session" in s
 
 
 def partial_session_tape(minutes, pre=None):

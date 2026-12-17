@@ -297,6 +297,21 @@ def _nasdaq_day_range(sym):
             "prev_close": _num(r0.get("previousClose"))}
 
 
+_US_ACTIVE_OFF = ("pre-market", "after-hours")
+
+
+def _us_status_active(status):
+    """Nasdaq marketStatus 是否属于「有当日成交的活跃时段」。
+
+    ★ 2026-12-17 实测：常规盘中改报 "U.S. Trading Session"（旧值 "Open"）。
+    只写字面量 `in ("Open", ...)` 会让 active=False ⇒ 昨收掉成 bars[-2]
+    （ARM 报 156.44，真值 170.79）、当日 high/low/volume 也丢。
+    含 "open" 或 "trading session" 都算盘中；Pre-Market/After-Hours 照旧算活跃。
+    """
+    s = str(status or "").strip().lower()
+    return s in _US_ACTIVE_OFF or "open" in s or "trading session" in s
+
+
 def fetch_us_nasdaq(symbol):
     """Nasdaq 官方 API 主源：历史日线 + 实时/盘前快照。
 
@@ -335,7 +350,8 @@ def fetch_us_nasdaq(symbol):
 
     # 当日真实区间：/historical 盘中无当日 bar、/info 不带区间 ⇒ 单发 realtime-trades。
     #   ★ 只在有明确交易时段时取（session="Cache" 属离线口径，不许当实时）。
-    active = mstatus in ("Open", "Pre-Market", "After-Hours")
+    #   2026-12-17 起常规盘中报 "U.S. Trading Session"（旧 "Open"）→ 统一走判定函数。
+    active = _us_status_active(mstatus)
     day = None
     if active:
         try:
