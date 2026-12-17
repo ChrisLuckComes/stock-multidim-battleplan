@@ -73,3 +73,6 @@ def _fallback_off(monkeypatch):
     monkeypatch.setenv("ASH_BAO_FALLBACK", "0")
     monkeypatch.setenv("ASH_TDX_FALLBACK", "0")
     monkeypatch.setenv("ASH_HITHINK_FALLBACK", "0")
+    # akshare 盘后源互补（2026-12-17）：默认「自动互补」开，测试里必须钉 0，
+    # 否则模拟失败分支会真去连 akshare（akshare 已装在 DEV 环境）。
+    monkeypatch.setenv("ASH_AK_FALLBACK", "0")

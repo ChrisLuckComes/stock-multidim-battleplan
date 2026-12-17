@@ -62,6 +62,7 @@ git log --oneline -1      # 应看到 3548cc0 或更新的提交
 
 ```bash
 <PY> -m pip install baostock          # 必需：日线数据源（前复权）
+<PY> -m pip install akshare          # 可选但推荐：盘后源互补（北交所/baostock 兜底/当日 bar 兜底，AGENTS.md §1h-3）
 <PY> -m pip install tdxpy             # ⛔ 2026-10-28 作废：通达信已收费不可用，不要装（主链路不依赖）
 <PY> -m pip install pytest            # 可选：跑回归测试
 ```
@@ -70,6 +71,7 @@ git log --oneline -1      # 应看到 3548cc0 或更新的提交
 
 ```bash
 <PY> -c "import baostock; print('baostock ok')"
+<PY> -c "import akshare; print('akshare ok')"   # 可选
 ```
 
 ### 2.3 账户配置与本机密钥
@@ -102,6 +104,7 @@ ASH_ACCOUNT=60000
 <PY> screener/bao_store.py --refresh-universe
 
 # ② 首次全量回填日线（baostock 前复权，DEFAULT_START=2025-07-01 起约 320 根/只）
+#    也可 --source akshare 走 akshare 盘后源（沪深京全覆盖；东财限流时自动降级腾讯）
 <PY> screener/scan_warfare.py --refresh --full --limit 60     # 先试跑 60 只，确认能跑通
 <PY> screener/scan_warfare.py --refresh --full                # 再全量，6~10 分钟
 ```
@@ -399,6 +402,8 @@ baostock 盘中不返回当日日线，刷了白刷。盘中要的是「今日�
 baostock 当日数据一般 17:00 后才齐，15:20 那次偶尔拿不到当日。
 **不是故障**，脚本会用前一交易日口径正常出报告；prompt 第 5 条已要求 AI 在回复里
 标注真实数据日期。要补当日就次日再跑一次 `--refresh`。
+⚑ 装了 akshare 时（2026-12-17 起，AGENTS.md §1h-3）：收盘 `ensure_today_bars` 兜底会自动用
+akshare 日线再补一次；也可 `--refresh --source akshare` 直接补缺日/北交所。
 
 **Q4：ST 票怎么排除的？**
 两层保险：① 数据层 `bao_store.is_st(name)`（含 "ST" 或 "退"），建清单时就剔除并清库；

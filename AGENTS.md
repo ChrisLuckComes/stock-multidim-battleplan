@@ -418,6 +418,32 @@ P95 就被撑高，**明显在吸筹的票也会算出 SCR90 20%+ 被判「发�
 > **测试**：`python -m pytest tests/test_hithink_api.py -q`（全 mock、零联网）；conftest 统一把
 > `ASH_HITHINK_FALLBACK` 钉 `0`，测兜底链路的用例自行 `setenv("1")`。
 
+### 1h-3. akshare 盘后日线源（screener/ak_store.py · 2026-12-17 接入，baostock 互补）
+
+> 老罗 2026-12-17：「接入 https://github.com/akfamily/akshare 作为 A 股盘后源，和 baostock 互补」。
+> 适配层 `screener/ak_store.py`（lazy import akshare；未装静默禁用、不抛错），走 `bao_store.py`
+> 同一套 SQLite 前复权库（`adjustflag='2'` 同口径：实测 601208 与 baostock 重叠 357 根收盘 diff=0.0；
+> 600519 2026-12-16 O/H/L/C 一致，成交量腾讯按手取整差 ~0.001%）。
+>
+> **后端自动降级**（`AK_BACKEND=em|tx|sina` 可强制）：
+> `em` 东财 push2his（单请求、沪深京）→ `tx` 腾讯 newfqkline（支持北交所/带前缀指数）→ `sina` 新浪（兜底）。
+> ⚑ 东财高频会限流（`Push2RateLimitError`）：命中即本进程冷却 `AK_EM_COOLDOWN` 秒（默认 300s），
+> 期间自动跳过 em 走 tx。`em` 只接受 6 位股票代码（带前缀指数 `sh000001` 会被 akshare 按 code 首位
+> 拼成 `0.000001` = 平安银行，代码直接拒绝 → 交 tx）。全局限速 `AK_THROTTLE`（默认 0.10s/只，跨线程）。
+>
+> **互补点（`ASH_AK_FALLBACK`，默认开；`=0` 关掉下述自动路径，显式 `--source akshare` 不受限）**：
+> 1. `bao_store.py --refresh --source akshare`：akshare 当源（增量/全量/除权重叠校验与 baostock 同语义）；
+> 2. `--source auto`：baostock 登录超时/失败/未装 → 先降 akshare（整批，含北交所）→ 仍失败的票落腾讯前复权；
+> 3. 北交所（baostock 无 bj）：有 akshare 时优先 akshare（支持 `bj920522`），失败/未装再落腾讯 newfqkline；
+> 4. `ensure_today_bars`：腾讯合成仍补不到的当日 bar，用 akshare 日线（含当日）再试一次。
+> ⚑ `bao_login_safe` 遇 baostock 未装返回 None（不再 ModuleNotFoundError），交 auto 链降级。
+>
+> **用法 / 自检**：
+> - `python screener/ak_store.py 600519 920522 --start 2026-12-01`（单票快速看；`--backend tx|em|sina`、`--json`）
+> - `python screener/bao_store.py --refresh --source akshare [--full] [--code ...] [--workers N]`
+> - 回归：`python -m pytest tests/test_ak_store.py -q`（18 项，全 mock、零联网）；conftest 统一钉 `ASH_AK_FALLBACK=0`。
+> - 依赖：`pip install akshare`（会带 pandas/numpy；未装时「自动互补」退回腾讯，不报错）。
+
 ### 1i. 全市场选股器（screener/ · 2026-10-19 建）
 
 > 四步：`bao_store.py`（数据层）· `scan_warfare.py`（扫描）· `scr_sweep.py`（筹码闸）· `deliver_dual_surge.py`（交付主表）。
@@ -432,7 +458,7 @@ P95 就被撑高，**明显在吸筹的票也会算出 SCR90 20%+ 被判「发�
 > **第五节「板块强但今日无买点 → 明日盯回踩」**：最强板块当天可能一只都买不到（刚拉起没回踩），这一节列板块内涨幅前列票，回答"明天盯什么"，**只作观察不是买入名单**。
 > 起因：每天选出 N 个不同板块的票，5 万本金买 3 只就满，被迫"每样一点"，拿没有板块支撑的票对冲（圆通速递 = 物流方向当天零资金，纯为分散买，白亏）。
 
-- **口径**：`baostock` **前复权**（`adjustflag='2'`）+ 本地 SQLite `data/screener.db`（215MB，**不入库**）。
+- **口径**：`baostock` **前复权**（`adjustflag='2'`）+ `akshare` 互补（2026-12-17，见 §1h-3）+ 本地 SQLite `data/screener.db`（215MB，**不入库**）。
   与战术执行链路（sina/tdx **不复权**）**刻意分家**，禁止混用（见 1g/1h）。
 - **三个已踩过的坑**：① 东财 clist 本机被拒 ⇒ universe 走新浪分页（**每页硬上限 100**）；
   ② baostock 取数 ≈0.75ms/根，`DEFAULT_START='2025-07-01'`（320 根）才跑得动，2024 起要 2.7 小时；
