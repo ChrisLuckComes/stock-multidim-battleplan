@@ -72,3 +72,4 @@ _MR.fetch_index_bars = _neutral_fetch
 def _fallback_off(monkeypatch):
     monkeypatch.setenv("ASH_BAO_FALLBACK", "0")
     monkeypatch.setenv("ASH_TDX_FALLBACK", "0")
+    monkeypatch.setenv("ASH_HITHINK_FALLBACK", "0")

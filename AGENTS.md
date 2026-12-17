@@ -397,6 +397,27 @@ P95 就被撑高，**明显在吸筹的票也会算出 SCR90 20%+ 被判「发�
   已同日本次修正。
 - **依赖**：baostock 为可选依赖，未装则静默禁用；CLI `python fetch/bao_fallback.py sh600036 -n 5`（显式调用即启用）。回归 `python -m pytest tests/test_bao_fallback.py -q`（全 mock，零联网）。
 
+### 1h-2. 同花顺金融数据（hithink_api.py · 2026-12-17 接入）
+
+> **来源**：同花顺官方 REST（`https://fuyao.aicubes.cn`，文档 github.com/Hithink-Tech-Org/Financial-API）；
+> 认证 `X-api-key: <HITHINK_FINANCE_API_KEY>`，key 写本机 `.env.local`（gitignore，绝不入库、不打印）；
+> 成功判据 HTTP 200 且信封 `code == 0`。模块 `hithink_api.py`（纯标准库 urllib，无新依赖）+ CLI。
+>
+> **接入位置**：`bars_source.ash_bars` 网络层 **sina 失败之后**先试同花顺日线，再落 baostock / tdx。
+> 开关 `ASH_HITHINK_FALLBACK`（默认开；**没配 key 自动跳过**，不刷屏不抛错）；口径
+> `adjust='none'` **不复权、volume 单位股**，与 sina 同口径（600519 2026-12-16 逐字段与库内一致）。
+> 2026-12-17 起链路：**sina（主力）→ 同花顺（兜底，有 key 时）→ baostock → tdx → 空**。
+>
+> **能力清单**（`python hithink_api.py --help`）：
+> - 行情：`quote <codes...>` / `snapshot`（快照，≤100 只/批）、`kline <code> --start --end --adjust {none,forward,backward}`（日 K，默认 `none`）、`kline_batch`
+> - 基础：`search <关键词>`（代码/中文名消歧）、`valuation <codes...>`（PE_TTM/PE_MRQ/PB/PS/PCF）
+> - 特色：`limit-up` / `limit-down` / `limit-break`（涨停/跌停/炸板池，按交易日）、`ladder`（近 30 日连板天梯）
+> - 自检：`python hithink_api.py ping`
+> - ⚑ 「端内专用」能力（资金流向 / 筹码形态 / 高频动向等）此 Key 无权限，模块未提供，不要调。
+>
+> **测试**：`python -m pytest tests/test_hithink_api.py -q`（全 mock、零联网）；conftest 统一把
+> `ASH_HITHINK_FALLBACK` 钉 `0`，测兜底链路的用例自行 `setenv("1")`。
+
 ### 1i. 全市场选股器（screener/ · 2026-10-19 建）
 
 > 四步：`bao_store.py`（数据层）· `scan_warfare.py`（扫描）· `scr_sweep.py`（筹码闸）· `deliver_dual_surge.py`（交付主表）。

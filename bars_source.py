@@ -428,6 +428,23 @@ def snapshot_stale(snap, market, now=None, mtime=None):
 
 
 # ─────────────────────────── 统一入口 ───────────────────────────
+def _hithink_fallback(prefix, code, n):
+    """sina 返回空后的同花顺金融数据兜底（2026-12-17 接入；见 hithink_api.py）。
+
+    开关 ASH_HITHINK_FALLBACK（默认开，但没配 key 时自动不启用）——与本文件 bao/tdx
+    两个兜底同一模式：失败不抛出、不刷屏，只给 note。
+    口径：adjust='none' 不复权、volume 单位股，与 sina 一致。
+    """
+    try:
+        from hithink_api import daily_ash
+    except Exception:
+        return [], None
+    try:
+        return daily_ash(prefix, code, n)
+    except Exception as e:
+        return [], f"同花顺兜底异常已忽略（{e.__class__.__name__}: {e}）"
+
+
 def _bao_fallback(prefix, code, n):
     """sina 返回空后的 baostock 次主力兜底（2026-10-19 老罗拍板；默认关，见 fetch/bao_fallback.py）。
 
@@ -512,6 +529,16 @@ def ash_bars(prefix, code, n=140, *, fetch=sina_raw, snap_dirs=None,
         notes.append(f"缓存未命中（{why}）")
     bars = fetch(prefix, code, n=n)
     src_tag = "sina"
+    if not bars:
+        # sina 失败 → 同花顺官方接口兜底（2026-12-17 接入；默认开，无 key 自动跳过；
+        # adjust='none' 不复权、volume 单位股，与 sina 同口径）
+        ht_bars, ht_note = _hithink_fallback(prefix, code, n)
+        if ht_note:
+            notes.append(ht_note)
+        if ht_bars:
+            bars, src_tag = ht_bars, "hithink"
+            notes.append("sina 失败 → 已用 **同花顺兜底**（不复权、volume 同为「股」，"
+                         "与 sina 同口径）")
     if not bars:
         # sina 失败 → baostock 次主力兜底（2026-10-19 老罗拍板；默认关，ASH_BAO_FALLBACK=1 才启用；
         # adjustflag='3' 不复权与 sina 同口径，见 fetch/bao_fallback.py）

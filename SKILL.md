@@ -15,7 +15,7 @@ disable-model-invocation: true
 > **基本面取数**：`tdx_security_deep_info`（TDX MCP）自 2026-10-28 起已停用，**不要再调用**（见 AGENTS.md §1g）；F10 财务深度改用免费源 / `fetch_market.py`。历史解析口径（`python tdx_deep_fin.py <落盘文件> --fin`：自动解析 + 按报告期排序去重 + 单位换算 + **单季/累计口径反查**）与坑位见 [data-operations.md](references/data-operations.md) 第 11 条。
 >   
 > ⚠ **TDX 已整节作废（2026-10-28 起收费不可用）**：不要调用 `tdx_lookup` / `tdx_quotes` / `tdx_kline` / `tdx_security_deep_info`，不要设 `ASH_TDX_FALLBACK=1`，不要装 tdxpy / mootdx，不要用 `data/tdx/` 快照目录；主链路 sina（主）→ baostock（次）→ 空，收盘增量走 `ensure_today_bars`（新浪日K + 腾讯分钟线合成）。详见 AGENTS.md §1g。
-> ⚠ **现行兜底只有 baostock**：`fetch/bao_fallback.py`（2026-10-19 老罗拍板）——sina 空时触发、默认关（`ASH_BAO_FALLBACK=1`）、`adjustflag='3'` 不复权与 sina 同口径（volume 单位股无需换算），**screener 前复权路径不接**；「统一成前复权」已否决，论证见 AGENTS.md 1h 节。
+> ⚠ **兜底链**：`fetch/bao_fallback.py`（2026-10-19 老罗拍板）——sina 空时触发、`ASH_BAO_FALLBACK=1` 开、`adjustflag='3'` 不复权与 sina 同口径（volume 单位股无需换算），**screener 前复权路径不接**；「统一成前复权」已否决，论证见 AGENTS.md 1h 节。2026-12-17 起 sina 失败后先试 **同花顺金融数据**（`hithink_api.py`：`HITHINK_FINANCE_API_KEY` 写在 `.env.local`，`ASH_HITHINK_FALLBACK` 默认开、无 key 自动跳过，`adjust='none'` 不复权/volume 股），再落 baostock / tdx —— 细节与 CLI（`python hithink_api.py ping|quote|kline|search|valuation|limit-up|ladder`）见 AGENTS.md §1h-2。
 
 ## 运行根（任何 Agent，禁止写死路径）
 
