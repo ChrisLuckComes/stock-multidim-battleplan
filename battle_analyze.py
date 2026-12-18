@@ -1095,6 +1095,53 @@ def _pick_recommend_us(rows, z, bars=None):
     return None
 
 
+def _pick_recommend_us_up(rows, z, bars, last_c, t1, atr_v):
+    """★ 2026-12-17（老罗拍板）：美股**向上突破跟进档**（不回踩怎么办）。
+
+    根因：LSCC 12-14 引擎已给现价档 R7、notes 也写了突破确认 buy-stop 156.27，
+    但结构化字段 rec_up 在美股被硬关 None（旧 1743 行 `None if is_us ...`），
+    不回踩路径只活在文本里、没进决策字段 ⇒ 落地时被丢，价格从未回踩直接踏空 +10.9%。
+    AGENTS 第 330 行铁律「只买回踩就会踏空」此前只进文档未进引擎——本函数补上。
+
+    与 A 股 `_pick_recommend_cn_up` 对齐，但执行口径按美股：
+      · 可 buy-stop 隔夜预挂（T+0、无 T+1 约束）⇒ exec_note 不再写「需盯盘手动打」；
+      · 正常仓位（老罗 12-17 拍板，不搞半仓试错），股数由下游统一按 us_lots 算；
+      · 取价：odds 里 entry > 现价（need_pct>0）、R≥MIN_RR、止损≥0.35×ATR 的向上行，
+        按 r1 × 向上达成率联合排序（与 A 股同尺，避免纯 r1 偏向等不到的深价）；
+      · 禁追场景（大阳当日 / 延伸）下，**与主档并列给价**——主档等回踩，本档给向上突破，
+        谁先到做谁；顶部确认 / 硬否决由上层闸门处理，本函数只负责「给价」。
+    取不到合格档就返回 None，不改变其他票行为。
+    """
+    if last_c is None:
+        return None
+    struct_stop = (z or {}).get("struct_stop")
+    cands = []
+    for r in rows or []:
+        if r.get("entry") is None or r["entry"] <= last_c:
+            continue
+        if r.get("r1") is None or r["r1"] < MIN_RR:
+            continue
+        if (r.get("risk_atr") or 0) < 0.35:
+            continue
+        if struct_stop is not None and r["entry"] <= struct_stop:
+            continue
+        cands.append(r)
+    if not cands:
+        return None
+    scored = []
+    for r in cands:
+        ar, _ = _attain_rate(r, bars)
+        gap = (r["entry"] - last_c) / last_c if last_c else 0
+        up_attain = max(0.1, min(1.0, 1.0 - gap / 0.08))
+        scored.append((round((r.get("r1") or 0) * up_attain, 3), r))
+    scored.sort(key=lambda x: -x[0])
+    up = dict(scored[0][1])
+    up["track"] = "up"
+    up["exec_stop"] = up.get("stop")
+    up["exec_note"] = "向上突破跟进·可 buy-stop 隔夜预挂；跌回突破位即走"
+    return up
+
+
 def volprice_20d(bars):
     """近 20 日量价节奏（涨跌量比、放量/缩量天数、量能趋势）。"""
     seg = bars[-20:]
@@ -1736,12 +1783,17 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
     _no_chase = ("延伸" in str((plan or {}).get("verdict") or "")
                  and (plan or {}).get("recommend") is False)
     rec = pick_recommend(odds, z, bars=bars, us=is_us, no_chase=_no_chase)
-    # ★ 深度 review P0 修（2026-11-05）：A 股向上突破跟单档（与向下回踩档并列）。
-    #   美股无此拆分（_pick_recommend_us 已含 chase 分支），rec_up 仅 A 股。
-    # ★ 2026-11-19：引擎判「突破已延伸·不追」时，向上突破跟单档一并关闭 ——
-    #   94.86 那种「再涨 3% 追」的档与「突破段已走完」直接冲突（正是追高）。
-    rec_up = (None if (is_us or _no_chase)
-              else _pick_recommend_cn_up(odds, z, bars, last_c, t1, atr_v))
+    # ★ 深度 review P0 修（2026-11-05）：向上突破跟单档（与向下回踩档并列）。
+    # ★ 2026-12-17（老罗拍板）：美股也产出 rec_up —— 旧版 `is_us` 硬关成 None，
+    #   致 LSCC 12-14「不回踩怎么办」只在 notes 文本里、没进决策字段而踏空 +10.9%。
+    #   美股走专用选档（可 buy-stop 预挂、正常仓位），A 股维持原逻辑。
+    # ★ 2026-11-19：A 股引擎判「突破已延伸·不追」时向上档一并关闭 ——
+    #   94.86 那种「再涨 3% 追」与「突破段已走完」冲突（正是追高）。美股不走此关：
+    #   禁追场景恰恰需要「不回踩」的向上突破路径，与本档语义一致（见函数 docstring）。
+    rec_up = (
+        _pick_recommend_us_up(odds, z, bars, last_c, t1, atr_v) if is_us else
+        (None if _no_chase else _pick_recommend_cn_up(odds, z, bars, last_c, t1, atr_v))
+    )
     touch_px = None
     if rec and rec.get("entry") is not None and rec["entry"] < last_c:
         touch_px = rec["entry"]
@@ -1836,6 +1888,34 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
                     % (round(_sz_stop, 2), z.get("hard_dist_atr"), round(_st, 2),
                        rec["qty"], "%d" % _loss,
                        (_loss / (account * _rp)) if account else 0, rec["qty_if_struct"]))
+    # ★ 2026-12-17：向上突破跟进档（rec_up）算正常仓位 —— 老罗拍板「正常仓位、
+    #   不搞半仓试错」。用本档自己的 entry / 执行止损，走与 rec 同一套 us_lots /
+    #   ash_lots 风险预算法；现金与单笔硬顶同样夹一次，避免「只给价不给股数」。
+    if rec_up and rec_up.get("entry") is not None:
+        _up_stop = rec_up.get("exec_stop") or rec_up.get("stop")
+        _up_stop, _up_basis = sizing_stop_of(rec_up, z)
+        rec_up["stop_sizing"] = _f(_up_stop)
+        rec_up["stop_sizing_basis"] = _up_basis
+        rec_up["risk_sizing"] = (_f(rec_up["entry"] - _up_stop, 2)
+                                 if isinstance(_up_stop, (int, float)) else None)
+        _up_rp = P.US_RISK_PCT if is_us else P.ASH_RISK_PCT
+        if is_us:
+            rec_up["qty"] = P.us_lots(account, rec_up["entry"], _up_stop)
+            if rec_up["qty"] and cash is not None:
+                _room = int(cash / rec_up["entry"]) if rec_up["entry"] else 0
+                rec_up["qty"] = min(rec_up["qty"], max(0, _room))
+        else:
+            rec_up["qty"] = P.ash_lots(account, rec_up["entry"], _up_stop, code,
+                                       cap_amt=single_cap_with_cash(account, cash))
+        if isinstance(scale, (int, float)) and 0 < float(scale) < 1 and rec_up.get("qty"):
+            _us = int(rec_up["qty"] * float(scale))
+            if not is_us:
+                _us = P.ash_round_qty(_us, code)
+            rec_up["qty"] = _us or 0
+            rec_up["size_scale_applied"] = float(scale)
+        rec_up["amount"] = _f((rec_up["qty"] or 0) * rec_up["entry"], 0)
+        rec_up["pct_account"] = _f(rec_up["amount"] / account * 100, 1) if account else None
+        rec_up["risk_amt"] = _f((rec_up["qty"] or 0) * (rec_up["risk_sizing"] or 0), 0)
     # ★ 深度 review P0 修（2026-11-05）：R 单一真源 —— 展示 R 用「实际执行止损腿」
     #   （stop_sizing / risk_sizing，与仓位同源）重算，不再用矩阵账面止损撑出两套 R。
     #   回测：34.8% 的推荐档 exec_stop 偏离 >5% ⇒ 同一份报告两套止损 / 两套 R（薄止损假赔率）。
@@ -2647,8 +2727,11 @@ def summarize(r):
     _up = [o for o in r["odds"] if o.get("entry") is not None and o["entry"] > _last]
     L.append("   【向下 / 回踩档】买点在现价下方 ⇒ 可隔夜预挂限价")
     L.extend(_odds_rows(_dn, 6))
+    _dump_mak = str((r.get("meta") or {}).get("market") or "CN").upper()
     if _up:
-        L.append("   【向上 / 突破档】★ 触发价在现价上方 ⇒ A股无 buy-stop，只能盯盘手动打")
+        _up_how = ("美股可 buy-stop 隔夜预挂" if _dump_mak == "US"
+                   else "A股无 buy-stop，只能盯盘手动打")
+        L.append("   【向上 / 突破档】★ 触发价在现价上方 ⇒ %s" % _up_how)
         L.extend(_odds_rows(_up, 6))
     else:
         L.append("   【向上 / 突破档】⚠ 本模式未给出上方触发档（应复核，规则 21 要求双向）")
