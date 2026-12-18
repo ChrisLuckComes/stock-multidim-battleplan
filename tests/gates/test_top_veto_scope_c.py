@@ -13,7 +13,13 @@ guard 的四件事：
   ③ 强拉但当日存在旗形结构 ⇒ 同样降级；
   ④ `veto_scope="legacy"` 可完整回退旧口径（对照/回测用），筛选层 `screen_exclude` 同步。
 
-fixture：`tests/fixtures/top_veto_scope_c.json`（301101 真实历史时点，80 根窗口，离线）。
+⚑ 2026-12-17 同步破颈线确认口径（用户拍板）：
+  `top_judgment.confirm_state` 对几何形态改用「收盘跌破形态颈线」确认，不再沿用
+  「次日收盘 < 信号棒收盘」。原 fixture `tests/fixtures/top_veto_scope_c.json`
+  里的 301101/600178 真实历史时点，按颈线检验**均未破位**（旧口径下是「次日收低」
+  造成的假确认）⇒ 期望值已同步改为 pending/未确认，作为真实样本回归留存。
+  C 口径四分支的正面用例改用合成序列（尾段收盘真实跌破颈线 109.34 / 111.82）。
+
 跑法：`python tests/gates/test_top_veto_scope_c.py`
 """
 import json
@@ -45,6 +51,40 @@ def bars_of(tag):
     return [dict(b) for b in cases()[tag]["bars"]]
 
 
+# ── 合成「已破颈线」样本（C 口径正面用例）────────────────────────────────
+def _bars_from_closes(closes, spread=0.006):
+    out = []
+    for i, c in enumerate(closes):
+        out.append({"d": "d%03d" % i, "o": c, "h": c * (1 + spread),
+                    "l": c * (1 - spread), "c": c, "v": 1.0})
+    return out
+
+
+def _closes_from_legs(legs, start=100.0, flat_bars=15):
+    closes = [start] * flat_bars
+    cur = start
+    for target, n in legs:
+        step = (target - cur) / n
+        for _ in range(n):
+            cur += step
+            closes.append(cur)
+    return closes
+
+
+def nonstrong_confirmed_bars():
+    """双重顶 120/110/120 → 尾段收 109 跌破颈线 109.34；20 日涨幅 <15%（非强拉）。"""
+    return _bars_from_closes(
+        _closes_from_legs([(120, 10), (110, 8), (120, 8), (109, 2)],
+                          start=100.0, flat_bars=15))
+
+
+def strong_confirmed_bars():
+    """同一双顶形态 → 尾段收 111.7 跌破颈线 111.82；20 日涨幅 ≥15%（强拉）。"""
+    return _bars_from_closes(
+        _closes_from_legs([(120, 6), (110, 3), (120, 4), (111.7, 2)],
+                          start=94.0, flat_bars=20))
+
+
 class TestVetoScopeC(unittest.TestCase):
     """C 口径的四条边界。"""
 
@@ -61,16 +101,31 @@ class TestVetoScopeC(unittest.TestCase):
                                  f"{tag} 仓位系数漂移")
                 self.assertEqual(v["pattern_cn"], e["pattern"])
 
-    def test_nonstrong_is_downgraded_not_blocked(self):
-        """① 非强拉（301101 2026-10-22，20 日 +3.19%）⇒ 降级缩仓，不再禁买。
+    def test_real_fixtures_not_falsely_confirmed(self):
+        """真实样本：旧「次日收低」口径的三例假确认，按颈线口径均为待确认、不否决。
 
-        这天的实际后续：次日 10-23 **+19.99% 涨停**（旧口径的典型误杀）。
+        301101 10-22 之后次日 +19.99% 涨停——正是旧口径的典型误杀；修正后
+        收盘从未跌破形态颈线 ⇒ state=pending，不构成 block、也不触发降级。
         """
-        v = TJ.top_verdict(bars_of("downgrade_nonstrong"))
+        for tag in ("downgrade_nonstrong", "block_keep_wedge", "block_keep_vtop"):
+            with self.subTest(tag=tag):
+                v = TJ.top_verdict(bars_of(tag))
+                self.assertEqual(v["state"], "pending", f"{tag} 不该被判已确认")
+                self.assertEqual(v["level"], "alert")
+                self.assertFalse(v["veto_downgraded"], f"{tag} 未确认则谈不上降级")
+                self.assertFalse(v["top"]["block"])
+                self.assertGreater(v["size_factor"], 0.0)
+        v_flag = TJ.top_verdict(bars_of("downgrade_flag"))
+        self.assertEqual(v_flag["level"], "ok")
+
+    def test_nonstrong_is_downgraded_not_blocked(self):
+        """① 非强拉（20 日 <15%）且收盘跌破颈线 ⇒ 已确认但降级缩仓，不再禁买。"""
+        v = TJ.top_verdict(nonstrong_confirmed_bars())
+        self.assertEqual(v["state"], "confirmed")
+        self.assertEqual(v["confirmed_level"], "破颈线")
         self.assertEqual(v["level"], "alert")
         self.assertTrue(v["veto_downgraded"])
         self.assertEqual(v["size_factor"], 0.5)
-        self.assertAlmostEqual(v["gain20"], 3.19, places=2)
         self.assertLess(v["gain20"], TJ.VETO_MIN_GAIN20)
         # 文案不得再说「未确认」（这批是已确认后被降级的）
         self.assertIn("降级", v["level_cn"])
@@ -80,15 +135,15 @@ class TestVetoScopeC(unittest.TestCase):
         self.assertFalse(v["top"]["block"])
 
     def test_strong_without_flag_keeps_block(self):
-        """② 强拉且无旗形 ⇒ 保留 block（上升楔形 / V顶 各一例）。"""
-        for tag in ("block_keep_wedge", "block_keep_vtop"):
-            with self.subTest(tag=tag):
-                v = TJ.top_verdict(bars_of(tag))
-                self.assertEqual(v["level"], "block", f"{tag} 不该被放开")
-                self.assertFalse(v["veto_downgraded"])
-                self.assertEqual(v["size_factor"], 0.0)
-                self.assertGreaterEqual(v["gain20"], TJ.VETO_MIN_GAIN20)
-                self.assertFalse(v["flag_seen"])
+        """② 强拉且无旗形 ⇒ 保留 block（收盘跌破颈线 ⇒ 已确认）。"""
+        v = TJ.top_verdict(strong_confirmed_bars())
+        self.assertEqual(v["state"], "confirmed")
+        self.assertEqual(v["confirmed_level"], "破颈线")
+        self.assertEqual(v["level"], "block")
+        self.assertFalse(v["veto_downgraded"])
+        self.assertEqual(v["size_factor"], 0.0)
+        self.assertGreaterEqual(v["gain20"], TJ.VETO_MIN_GAIN20)
+        self.assertFalse(v["flag_seen"])
 
     def test_strong_with_flag_is_downgraded(self):
         """③ 强拉但当日有旗形结构 ⇒ 也降级（数据：该组 Δ+2.70pp，否决即误杀）。
@@ -97,14 +152,14 @@ class TestVetoScopeC(unittest.TestCase):
         短窗下难以稳定复现，故注入一个旗形条目锁定分支逻辑。
         """
         real = TJ.detect_top_shapes
-        v0 = TJ.top_verdict(bars_of("block_keep_wedge"))
+        v0 = TJ.top_verdict(strong_confirmed_bars())
         self.assertEqual(v0["level"], "block")          # 前提：无旗形时是 block
 
         def with_flag(b, *a, **kw):
             return list(real(b, *a, **kw)) + [{"pattern": "旗形"}]
 
         with mock.patch.object(TJ, "detect_top_shapes", side_effect=with_flag):
-            v1 = TJ.top_verdict(bars_of("block_keep_wedge"))
+            v1 = TJ.top_verdict(strong_confirmed_bars())
         self.assertTrue(v1["flag_seen"])
         self.assertTrue(v1["veto_downgraded"])
         self.assertEqual(v1["level"], "alert")
@@ -112,7 +167,7 @@ class TestVetoScopeC(unittest.TestCase):
 
     def test_legacy_scope_restores_old_behaviour(self):
         """④ `veto_scope="legacy"` 完整回退：同一根 bar 从 alert 回 block。"""
-        b = bars_of("downgrade_nonstrong")
+        b = nonstrong_confirmed_bars()
         v_new = TJ.top_verdict(b)
         v_old = TJ.top_verdict(b, veto_scope=TJ.VETO_SCOPE_LEGACY)
         self.assertEqual(v_new["level"], "alert")
@@ -123,12 +178,12 @@ class TestVetoScopeC(unittest.TestCase):
 
     def test_strict_mode_not_trimmed_by_c(self):
         """`--strict`（信号当日即避雷）是另立口径，C 不裁它。"""
-        v = TJ.top_verdict(bars_of("downgrade_nonstrong"), strict=True)
+        v = TJ.top_verdict(nonstrong_confirmed_bars(), strict=True)
         self.assertFalse(v["veto_downgraded"])
 
     def test_screen_exclude_follows_c(self):
         """筛选层同步：降级的不剔除，legacy 下照旧剔除。"""
-        b = bars_of("downgrade_nonstrong")
+        b = nonstrong_confirmed_bars()
         ex_new, why_new, _ = TJ.screen_exclude(b)
         ex_old, why_old, _ = TJ.screen_exclude(b, veto_scope=TJ.VETO_SCOPE_LEGACY)
         self.assertFalse(ex_new, "降级后不该在筛选层被剔除")
@@ -142,7 +197,7 @@ class TestGateNoteNotSilent(unittest.TestCase):
     def test_downgraded_keeps_recommend_and_writes_note(self):
         import rule123 as R
         fake = {"recommend": True, "verdict": "测试买点", "note": ""}
-        out = R.apply_top_signal_gate(dict(fake), bars_of("downgrade_nonstrong"))
+        out = R.apply_top_signal_gate(dict(fake), nonstrong_confirmed_bars())
         self.assertTrue(out["recommend"], "降级后不得压掉 recommend")
         self.assertTrue(out.get("top_signal_downgraded"))
         self.assertIn("缩仓 0.5", out["note"])
@@ -153,7 +208,7 @@ class TestGateNoteNotSilent(unittest.TestCase):
     def test_blocked_still_vetoes(self):
         import rule123 as R
         fake = {"recommend": True, "verdict": "测试买点", "note": ""}
-        out = R.apply_top_signal_gate(dict(fake), bars_of("block_keep_vtop"))
+        out = R.apply_top_signal_gate(dict(fake), strong_confirmed_bars())
         self.assertFalse(out["recommend"], "强拉无旗形必须保持否决")
         self.assertTrue(out.get("top_signal_veto"))
         self.assertEqual(out["top_signal"]["size_factor"], 0.0)

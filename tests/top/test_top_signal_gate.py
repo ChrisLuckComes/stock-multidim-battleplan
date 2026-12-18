@@ -199,10 +199,15 @@ def test_pre_breakout_order_is_suppressed_on_veto():
 
 
 def test_gate_reuses_cached_ev_block():
-    """build_ev 已算好的 top_signals 必须被复用（否则全市场扫描会重复计算）。"""
-    bars = app(t0_series(), [GRAVE, WEAK])
-    ev, b2, _ = R.build_ev(bars, ticker="688999")
-    assert "top_signals" in ev and ev["top_signals"]["state"] == "confirmed"
+    """build_ev 已算好的 top_signals 必须被复用（否则全市场扫描会重复计算）。
+
+    ⚑ 2026-12-17：原用 GRAVE+WEAK 让 build_ev 自然产出 confirmed，但那段序列
+      20 日涨幅为负、颈线未破，靠被修复的旧口径（< 信号收盘）才误判成 block。
+      本测试职责是「缓存复用」（见文件头说明），确认态改用 _fake_top() 精确构造，
+      不再拿真实 K 线凑——避免把用例绑死在已废弃的单K线确认口径上。
+    """
+    bars = app(t0_series(), [])
+    _, b2, _ = R.build_ev(bars, ticker="688999")
     marker = {"ok": True, "block": False, "state": "none", "signal": "cached"}
     out = R.apply_top_signal_gate({"recommend": True}, b2, {"top_signals": marker})
     assert out.get("top_signal_veto") is None and out["recommend"] is True

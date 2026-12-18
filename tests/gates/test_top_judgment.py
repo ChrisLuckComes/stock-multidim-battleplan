@@ -46,15 +46,18 @@ class TestTrendGateTopJudgment(unittest.TestCase):
         return bars_from_closes(closes_from_legs(legs))
 
     def test_double_top_then_weak_downgrades_without_strong_pull(self):
-        """双顶后次日走弱 ⇒ 形态已确认，但**非「强拉 ≥15% + 无旗形」** ⇒ C 口径降级缩仓。
+        """双顶后**收盘跌破颈线** ⇒ 形态已确认，但**非「强拉 ≥15% + 无旗形」** ⇒ C 口径降级缩仓。
 
+        ⚑ 2026-12-17 破颈线确认口径：几何形态的确认线是形态颈线（中间谷 109.34），
+        不是「次日收盘 < 信号棒收盘」。尾段压到 109（跌破颈线）才算 confirmed。
         ⚑ 2026-11-05 C 口径（老罗定）：否决权只留给「20 日涨幅 ≥15% 且无旗形结构」的形态；
         其余已确认形态一律 alert（size_factor 0.5）—— 仍预警、仍缩仓，但**不禁买**。
         强拉版对照见 test_double_top_strong_pull_confirms_block。
         """
-        bars = self._double_top_then([(112, 2)])
+        bars = self._double_top_then([(109, 2)])
         v = TJ.top_verdict(bars)
         self.assertEqual(v["state"], "confirmed", f"形态应已确认：{v.get('summary')}")
+        self.assertEqual(v["confirmed_level"], "破颈线")
         self.assertEqual(v["level"], "alert",
                          f"非强拉应降级为 alert，实际 {v['level']} / {v.get('summary')}")
         self.assertEqual(v["exit_code"], 1)
@@ -65,10 +68,15 @@ class TestTrendGateTopJudgment(unittest.TestCase):
         self.assertTrue(v["signal"]["is_top"], "峰值应是这一波最高点")
 
     def test_double_top_strong_pull_confirms_block(self):
-        """同一形态 + 20 日涨幅 ≥15% 且无旗形 ⇒ 保留否决权，level=block / 退出码 2。"""
-        closes = closes_from_legs([(120, 6), (110, 3), (120, 4), (112, 2)],
-                                  start=97.0, flat_bars=20)
+        """同一形态 + 20 日涨幅 ≥15% 且无旗形 ⇒ 保留否决权，level=block / 退出码 2。
+
+        尾段 111.7 收盘跌破颈线 111.82（基准起始价压到 94 保证 20 日涨幅仍 ≥15%）。
+        """
+        closes = closes_from_legs([(120, 6), (110, 3), (120, 4), (111.7, 2)],
+                                  start=94.0, flat_bars=20)
         v = TJ.top_verdict(bars_from_closes(closes))
+        self.assertEqual(v["state"], "confirmed")
+        self.assertEqual(v["confirmed_level"], "破颈线")
         self.assertEqual(v["level"], "block",
                          f"强拉应保留否决，实际 {v['level']} / {v.get('summary')}")
         self.assertEqual(v["exit_code"], 2)

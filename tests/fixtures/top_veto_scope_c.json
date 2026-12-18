@@ -4,8 +4,8 @@
   "date": "2026-10-22",
   "expect": {
    "level": "alert",
-   "downgraded": true,
-   "size_factor": 0.5,
+   "downgraded": false,
+   "size_factor": 0.75,
    "pattern": "三重顶",
    "flag_seen": false,
    "gain20": 3.19
@@ -651,7 +651,8 @@
     "c": 29.45,
     "v": 2056650.0
    }
-  ]
+  ],
+  "expect_note": "2026-12-17 破颈线确认口径修正后的期望：这三例在旧口径「次日收低」下被误判为已确认顶部；按形态颈线（收盘跌破才算破位）检验均未破位，故为 pending/未确认。"
  },
  "downgrade_flag": {
   "code": "600178",
@@ -1305,15 +1306,16 @@
     "c": 9.64,
     "v": 7544900.0
    }
-  ]
+  ],
+  "expect_note": "2026-12-17 破颈线确认口径修正后的期望：这三例在旧口径「次日收低」下被误判为已确认顶部；按形态颈线（收盘跌破才算破位）检验均未破位，故为 pending/未确认。"
  },
  "block_keep_wedge": {
   "code": "301101",
   "date": "2026-10-27",
   "expect": {
-   "level": "block",
+   "level": "alert",
    "downgraded": false,
-   "size_factor": 0.0,
+   "size_factor": 0.5,
    "pattern": "上升楔形",
    "flag_seen": false,
    "gain20": 18.3
@@ -1959,16 +1961,17 @@
     "c": 36.0,
     "v": 12564000.0
    }
-  ]
+  ],
+  "expect_note": "2026-12-17 破颈线确认口径修正后的期望：这三例在旧口径「次日收低」下被误判为已确认顶部；按形态颈线（收盘跌破才算破位）检验均未破位，故为 pending/未确认。"
  },
  "block_keep_vtop": {
   "code": "301101",
   "date": "2026-11-03",
   "expect": {
-   "level": "block",
+   "level": "alert",
    "downgraded": false,
-   "size_factor": 0.0,
-   "pattern": "V顶",
+   "size_factor": 0.75,
+   "pattern": "双重顶",
    "flag_seen": false,
    "gain20": 20.67
   },
@@ -2613,6 +2616,7 @@
     "c": 36.48,
     "v": 8291800.0
    }
-  ]
+  ],
+  "expect_note": "2026-12-17 破颈线确认口径修正后的期望：这三例在旧口径「次日收低」下被误判为已确认顶部；按形态颈线（收盘跌破才算破位）检验均未破位，故为 pending/未确认。"
  }
 }

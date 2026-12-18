@@ -150,16 +150,22 @@ def volume_tier(rvol):
     return "thin"
 
 
-def confirm_state(bars, i, m, max_age=None):
-    """次日确认制（老罗 2026-09-25：「需要次日确认，次日走弱 100% 是顶部了，
-    如果反包了就推翻结论」）。
+def confirm_state(bars, i, m, max_age=None, break_level=None):
+    """次日确认制（老罗 2026-09-25）+ 几何形态破位口径（老罗 2026-12-17）。
 
     只看形态**信号棒之后**的 K 线：
-      invalidated —— 任一其后收盘 > 信号棒最高价（反包/收复）⇒ 推翻
-      confirmed   —— 其后最早一根收盘 < 信号棒收盘（走弱）⇒ 顶部确认
-      pending     —— 信号即末根，或其后各根都夹在 [信号收盘，信号最高价] 之间
+      invalidated —— 任一其后收盘 > 信号棒最高价（反包/收复）⇒ 推翻，压倒一切
+      confirmed   —— 收盘**跌破形态颈线 break_level**（几何形态）；
+                     未传颈线时退回旧口径「收盘 < 信号棒收盘」（单K线兼容）
+      pending     —— 既没破位也没反包
 
-    ⚠ 本模块只改「形态层」为几何形态，这道闸门的口径与旧模块完全一致。
+    ⚑ 2026-12-17 修复（用户拍板）：几何形态（V顶/双顶/头肩顶…）自带颈线
+      break_level，其成立条件是「收盘跌破颈线」（见 top_shapes._det_v_top：
+      老罗 11-05 拍板 A，曾因错用峰价造成 1312/1312 假确认）。此前本闸门
+      统一用「次日收盘 < 信号棒收盘」⇒ 把大阳线突破后的正常回调一律锁成顶部
+      （ATEN 12/8 峰收 40.22、12/9 收 37.61 即 confirmed，而颈线 36.07 从未
+      收盘跌破）⇒ 确认层覆盖了形态层，属泛化错误。修复：传 break_level 时用
+      颈线判破位；不传则**完全保留旧行为**（废弃的单K线模块不受影响）。
     """
     after = list(enumerate(bars[i + 1:], start=i + 1))
     if max_age:
@@ -174,19 +180,27 @@ def confirm_state(bars, i, m, max_age=None):
                 "i": j, "d": b.get("d"), "c": c,
                 "level": "反包（收盘收复信号棒最高价）",
                 "reason": f"{b.get('d')} 收 {round(c, 2)} > 信号最高 {round(m['h'], 2)}"}
+    # 几何形态传 break_level ⇒ 破位线 = 颈线；否则维持单K线旧口径 = 信号棒收盘
+    brk = _f(break_level) if break_level is not None else None
+    break_px = brk if brk is not None else _f(m["c"])
     for j, b in after:
         c = _f(b.get("c"))
-        if c < m["c"]:
-            lv = ("破全根" if c < m["l"]
-                  else ("破实体" if c < min(m["o"], m["c"]) else "收低"))
+        if c < break_px:
+            if brk is not None:
+                lv = "破颈线"
+                reason = (f"{b.get('d')} 收盘 {round(c, 2)} 跌破形态颈线 "
+                          f"{round(brk, 2)}（形态破位，非单根走弱）")
+            else:
+                lv = ("破全根" if c < m["l"]
+                      else ("破实体" if c < min(m["o"], m["c"]) else "收低"))
+                reason = (f"{b.get('d')} {lv}（收 {round(c, 2)} < 信号收盘 "
+                          f"{round(m['c'], 2)}）")
             return "confirmed", {
-                "i": j, "d": b.get("d"), "c": c, "level": lv,
-                "reason": f"{b.get('d')} {lv}（收 {round(c, 2)} < 信号收盘 "
-                          f"{round(m['c'], 2)}）"}
+                "i": j, "d": b.get("d"), "c": c, "level": lv, "reason": reason}
     j0, b0 = after[0]
     return "pending", {"i": j0, "d": b0.get("d"), "c": _f(b0.get("c")), "level": "中性",
                        "reason": f"{b0.get('d')} 收 {round(_f(b0.get('c')), 2)}，"
-                                 "未走弱也未反包"}
+                                 "未破位也未反包"}
 
 
 def _bar_ratios(m):
@@ -306,7 +320,9 @@ def analyze_top_shapes(bars, atr_v=None, lookback=WAVE_LOOKBACK, scan=SCAN_BARS,
             state, conf = "pending", {"d": None, "c": None, "level": None,
                                        "reason": "盘中末根未走完，不判「次日走弱」"}
         else:
-            state, conf = confirm_state(bars, sig_i, m)
+            # ⚑ 几何形态用颈线破位确认（2026-12-17 修复）；无颈线者退回单K线旧口径
+            state, conf = confirm_state(bars, sig_i, m,
+                                        break_level=s.get("break_level"))
         rv = volume_ratio(bars, sig_i, n=vol_win)
         vt = volume_tier(rv)
         ratios = _bar_ratios(m)
