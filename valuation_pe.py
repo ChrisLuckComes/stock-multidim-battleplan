@@ -253,7 +253,7 @@ def main():
     ap.add_argument("--y25-np", type=float, help="上年全年归母（亿元）")
     ap.add_argument("--y25-rev", type=float, help="上年全年营收（亿元）")
     ap.add_argument("--ytd-np", type=float, help="今年前三季归母（亿元）")
-    ap.add_argument("--ytd-np-g", type=float, help="前三季归母同比（0.0468=+4.68%）")
+    ap.add_argument("--ytd-np-g", type=float, help="前三季归母同比（0.0468=+4.68%%）")
     ap.add_argument("--ytd-rev", type=float, help="今年前三季营收（亿元）")
     ap.add_argument("--ytd-rev-g", type=float, help="前三季营收同比")
     ap.add_argument("--t1", type=float, help="技术目标1")

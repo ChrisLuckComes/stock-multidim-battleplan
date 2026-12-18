@@ -152,7 +152,7 @@ def main():
                     choices=["severe_abnormal", "halt_check", "limit_down",
                              "limit_up", "continuous_limit", "normal"],
                     help="龙头真实状态（由外部注入；引擎不额外取数）")
-    ap.add_argument("--sector-chg", type=float, help="板块当日涨幅(%)，交易日注入")
+    ap.add_argument("--sector-chg", type=float, help="板块当日涨幅(%%)，交易日注入")
     ap.add_argument("--out", help="写出 JSON 路径")
     a = ap.parse_args()
 
