@@ -36,10 +36,28 @@
       BC   抢购高潮：chg≥7% 且量比≥2.0，且不是「收盘越过区间高」的突破
       SOW  弱势信号：chg≤−4% 且量比≥1.4，或长上影≥4% 且量比≥1.5。
            高潮/突破当日的上影不另记 SOW（同一根不能既是高潮又是其后的转弱）
-      Spring 终极震仓：盘中破近 20 日低但收盘拉回（下影≥2%）
+      Spring 终极震仓：盘中破近 20 日低，但收盘拉回并站回 20 日低之上（下影≥2%）
+  · 需求信号有效性：SOS/JOC 之后若收盘跌破该日低点 ⇒ 需求失败，不再算有效需求
+    （不触发吸筹，也不阻断下跌段）。
   · 派发的「转弱」必须发生在抢购高潮之后，且是没守住高点：
-      高潮之前的旧 SOW 不算；其后又创出更高高点的 SOW 作废。
-      收盘仍在刚突破的区间高之上、且本就满足上涨段时，不因派发先判而盖过上涨。
+      高潮之前的旧 SOW 不算；SOW 之后又创出更高高点的 SOW 作废；
+      连续阴线之后若已收复「高潮→阴线末」的高点，该段弱势同样作废；
+      收盘仍在刚突破的区间高之上、且本就满足上涨段时，不因派发先判而盖过上涨；
+      派发须「结构已坏」（2026-12-17）：上涨段成立且收盘仍在上行 MA20 之上时，
+      高位 BC + 其后 SOW/低量反抽 只算主升中的回调，不判派发（ATEN 12/8 案）。
+  · 顶部形态派发（无抢购高潮也能识别，解决磨顶/暴跌被误标上涨）：
+      近 60 日内出现「派发柱」——发生在当日 pos250≥70 且高点接近该段最高价
+      （≥该段高点×0.94）的：① 放量长上影（上影≥4%、量比≥1.8）；
+      ② 看跌吞没（阴线实体包住前一阳线实体，允许 1% 缺口容差，跌幅≤−3.5%、量比≥1.5）。
+      派发柱之后须有「缩量反抽失败」：反抽最高价回到派发柱收盘附近（≥97%），
+      但从未放量收盘站上派发柱高点；最近的反抽柱量 < 派发柱量×0.95，
+      且最新收盘仍低于派发柱高点。该形态命中即判派发（子状态写明柱型），
+      证伪锚为派发柱高点：其后任一根收盘站上柱高 1% 以上，或放量(≥柱量)
+      收盘站上柱高 ⇒ 派发形态失败。
+      有效性上限：派发柱超过 40 根，或收盘已低于柱收盘 30% 以上，
+      就不再挂「派发」，交由下跌段描述（避免把废墟里的票长期标成顶部）。
+  · 上涨段限制：距 60 日高回撤超过 −30% 时，即便 MA60/MA200 斜率仍向上
+    （长周期斜率滞后，如 8 月低点后的 60 日斜率），也不再贴「上涨」标签。
 
 CLI:
   python gates/wyckoff_stage.py 688981 603236 688018 [--json]
@@ -75,6 +93,20 @@ EVENT_LOOKBACK = 60     # 事件扫描窗口
 RANGE_LOOKBACK = 20     # 与 JOC 同一窗口：近端交易区间
 RANGE_HIGH_MIN_AGE = 3  # 区间高至少已存在 3 根；昨高是趋势新高，不是已站住的上沿
 CLIMAX_CHG = 7.0        # 抢购高潮的涨幅线；前一日已到这条线时，本日不是区间突破
+# 顶部形态派发（无 BC 的磨顶/看跌吞没）
+TOP_POS_MIN = 70.0      # 派发柱当日必须处于 250 日区间高位
+TOP_NEAR_RATIO = 0.94   # 派发柱高点 ≥ 该段最高价×0.94
+UPPER_SHADOW_MIN = 4.0  # 放量长上影：上影/昨收 ≥4%
+UPPER_SHADOW_VR = 1.8   # 放量长上影：量比 ≥1.8
+ENGULF_DROP_MIN = 3.5   # 看跌吞没：跌幅 ≥3.5%
+ENGULF_VR = 1.5         # 看跌吞没：量比 ≥1.5
+ENGULF_GAP_TOL = 0.01   # 吞没允许 1% 缺口容差
+REBOUND_NEAR = 0.97     # 反抽高点需回到派发柱收盘的 97% 以上
+REBOUND_VOL_MAX = 0.95  # 反抽柱量 < 派发柱量×0.95 ⇒ 缩量
+REBOUND_MAX_AGE = 20    # 反抽失败必须发生在派发柱后 20 日内（含当日）
+PATTERN_MAX_AGE = 40    # 派发柱超过 40 根 ⇒ 交给下跌段，不再长期挂「派发」
+PATTERN_MAX_DECLINE = -30.0  # 距派发柱收盘已跌超 -30% ⇒ 进入下跌段
+MARKUP_MAX_DD = -30.0   # 距 60 日高回撤超过 -30% ⇒ 不得再贴「上涨」
 
 DISCLAIMER = ("标注层：只描述位置与量价结构，不构成买卖结论；"
               "开仓/否决仍认现役闸门（板块D0 + 收盘站上MA20 + 放量确认 + session_decide）。"
@@ -185,6 +217,90 @@ def _mark_stale_sow(bars, events):
         e["stale"] = any(b["h"] > peak for b in bars[e["idx"] + 1:])
 
 
+def _mark_failed_demand(bars, events):
+    """需求信号（SOS/JOC）之后收盘跌破该日低点 → 需求失败，不再算有效需求。"""
+    for e in events:
+        if e["type"] not in ("sos", "joc"):
+            continue
+        low = e.get("low")
+        if low is None:
+            low = bars[e["idx"]]["l"]
+            e["low"] = _r2(low)
+        e["failed"] = any(b["c"] < low for b in bars[e["idx"] + 1:])
+
+
+def _pos_at(bars, idx, k=250):
+    """idx 时点的 k 日区间位置（收盘价口径，与 _range 一致）。"""
+    seg = bars[max(0, idx - k + 1):idx + 1]
+    if not seg:
+        return None
+    hi = max(b["h"] for b in seg)
+    lo = min(b["l"] for b in seg)
+    return (seg[-1]["c"] - lo) / (hi - lo) * 100 if hi > lo else None
+
+
+def _distribution_pattern(bars, n):
+    """高位派发柱 + 缩量反抽失败（不依赖抢购高潮 BC）。
+
+    只贴标签，不产生交易信号。派发柱 = 当日 pos250≥70、高点接近该段最高价，
+    且为放量长上影或看跌吞没；其后 20 日内反抽到柱收盘附近但量能不足、
+    始终未放量收复柱高 ⇒ 形态成立。放量收盘站上柱高即证伪。
+    """
+    out = {"active": False, "kind": None, "supply_date": None,
+           "supply_high": None, "supply_close": None, "supply_vr": None,
+           "pos_at_supply": None, "rebound_date": None, "rebound_vr": None,
+           "rebound_age": None}
+    for i in range(max(1, n - EVENT_LOOKBACK), n):
+        b, prev = bars[i], bars[i - 1]
+        base_v = sum(x["v"] for x in bars[i - 20:i]) / 20 if i >= 20 else 0
+        if not base_v or not prev["c"]:
+            continue
+        pos = _pos_at(bars, i)
+        if pos is None or pos < TOP_POS_MIN:
+            continue
+        window_hi = max(x["h"] for x in bars[max(0, i - EVENT_LOOKBACK + 1):i + 1])
+        if b["h"] < window_hi * TOP_NEAR_RATIO:
+            continue
+        vr = b["v"] / base_v
+        chg = (b["c"] / prev["c"] - 1) * 100
+        up_sh = (b["h"] - max(b["o"], b["c"])) / prev["c"] * 100
+        kind = None
+        if up_sh >= UPPER_SHADOW_MIN and vr >= UPPER_SHADOW_VR:
+            kind = "放量长上影"
+        elif (b["c"] < b["o"] and prev["c"] > prev["o"]
+              and b["o"] >= prev["c"] * (1 - ENGULF_GAP_TOL)
+              and b["c"] <= prev["o"] * (1 + ENGULF_GAP_TOL)
+              and chg <= -ENGULF_DROP_MIN and vr >= ENGULF_VR):
+            kind = "看跌吞没"
+        if not kind:
+            continue
+        follow = bars[i + 1:]
+        cand_window = follow[:REBOUND_MAX_AGE]
+        if not cand_window:
+            continue
+        rel, cand = max(enumerate(cand_window), key=lambda t: t[1]["h"])
+        if cand["h"] < b["c"] * REBOUND_NEAR or cand["c"] >= b["h"]:
+            continue
+        cand_vr = cand["v"] / b["v"] if b["v"] else None
+        if cand_vr is None or cand_vr >= REBOUND_VOL_MAX:
+            continue
+        if any(x["c"] > b["h"] * 1.01 or (x["c"] > b["h"] and x["v"] >= b["v"])
+               for x in follow):
+            continue                      # 其后收盘站上柱高1%或放量收复 ⇒ 形态失效
+        if bars[-1]["c"] >= b["h"]:
+            continue                      # 最新已站上柱高 ⇒ 不能再说反抽失败
+        if n - 1 - i > PATTERN_MAX_AGE:
+            continue                      # 顶部已过去太久 ⇒ 交给下跌段
+        if bars[-1]["c"] < b["c"] * (1 + PATTERN_MAX_DECLINE / 100):
+            continue                      # 已深跌到柱收盘 30% 以下 ⇒ 不是顶部区
+        return {"active": True, "kind": kind, "supply_date": str(b["d"]),
+                "supply_high": _r2(b["h"]), "supply_close": _r2(b["c"]),
+                "supply_vr": _r2(vr), "pos_at_supply": _r2(pos, 1),
+                "rebound_date": str(cand["d"]), "rebound_vr": _r2(cand_vr),
+                "rebound_age": n - 1 - (i + 1 + rel)}
+    return out
+
+
 # ─────────────────────────── 指标与事件 ───────────────────────────
 
 def _events(bars, n):
@@ -205,24 +321,26 @@ def _events(bars, n):
 
         climaxish = False
         if chg >= CLIMAX_CHG and vr >= 2.0 and br and br["above"]:
-            out.append(_evt("joc", "跳过小溪", b, i, chg, vr,
+            out.append(_evt("joc", "跳过小溪", b, i, chg, vr, low=_r2(b["l"]),
                             range_break=True, range_hi=_r2(br["hi"])))
             climaxish = True
         elif chg >= CLIMAX_CHG and vr >= 2.0:
             out.append(_evt("bc", "抢购高潮", b, i, chg, vr, high=b["h"]))
             climaxish = True
         elif chg >= 4 and vr >= 1.6 and b["c"] > hi20:
-            out.append(_evt("joc", "跳过小溪", b, i, chg, vr))
+            out.append(_evt("joc", "跳过小溪", b, i, chg, vr, low=_r2(b["l"])))
         elif chg >= 5 and vr >= 1.6:
-            out.append(_evt("sos", "需求信号", b, i, chg, vr))
+            out.append(_evt("sos", "需求信号", b, i, chg, vr, low=_r2(b["l"])))
         if chg <= -4 and vr >= 1.4:
             out.append(_evt("sow", "弱势信号", b, i, chg, vr))
         elif up_sh >= 4 and vr >= 1.5 and not climaxish:
             # 高潮或突破当天的上影是这根 K 线自己的一部分，不是「其后」的转弱。
             out.append(_evt("sow", "上影放量", b, i, up_sh, vr))
-        if b["l"] < lo20 and lo_sh >= 2 and b["c"] > b["l"]:
+        # Spring 的「拉回」必须是收盘站回被破的 20 日低点之上，而不是 c > l（恒真）。
+        if b["l"] < lo20 and lo_sh >= 2 and b["c"] > lo20:
             out.append(_evt("spring", "终极震仓", b, i, lo_sh, vr))
     _mark_stale_sow(bars, out)
+    _mark_failed_demand(bars, out)
     return out
 
 
@@ -243,9 +361,18 @@ def _streak_of(seg):
 
 
 def _streak_after(bars, bc_idx, lookback=10):
-    """高潮那根之后、且落在近 lookback 根里的最长连续阴线。高潮之前的阴线不算转弱。"""
+    """高潮那根之后、且落在近 lookback 根里的最长连续阴线及结束位置。"""
     start = max(bc_idx + 1, len(bars) - lookback)
-    return _streak_of(bars[start:])
+    best = cur = 0
+    best_end = None
+    for j in range(start, len(bars)):
+        if bars[j]["c"] < bars[j]["o"]:
+            cur += 1
+            if cur > best:
+                best, best_end = cur, j
+        else:
+            cur = 0
+    return best, best_end
 
 
 def _climax_failure(bars, events, today_vr):
@@ -256,7 +383,12 @@ def _climax_failure(bars, events, today_vr):
     last = bcs[-1]
     sow = any(e["type"] == "sow" and e["idx"] > last["idx"] and not e.get("stale")
               for e in events)
-    streak = _streak_after(bars, last["idx"])
+    streak, streak_end = _streak_after(bars, last["idx"])
+    if streak >= 4 and streak_end is not None:
+        # 连续阴线之后若已收复「高潮 → 阴线末」这一段的高点，该段弱势被否定。
+        peak = max(b["h"] for b in bars[last["idx"]:streak_end + 1])
+        if any(b["h"] > peak for b in bars[streak_end + 1:]):
+            streak = 0
     failed_hold = bars[-1]["c"] < last["high"]
     low_volume = (today_vr is not None and today_vr < 1.2
                   and last["idx"] < len(bars) - 1 and failed_hold)
@@ -310,6 +442,7 @@ def metrics(bars):
         "events": events,
         "prior_range": prior_range,
         "failure": _climax_failure(bars, events, _r2(today_vr)),
+        "distribution_pattern": _distribution_pattern(bars, n),
     }
 
 
@@ -334,20 +467,60 @@ def classify(m):
     ev_type = {e["type"] for e in ev}
     today_vr = m["volume"]["today_vr"]
     dd = m["drawdown_from_high60"]
+    n = m.get("bars")
+    today_idx = (n - 1) if isinstance(n, int) and n > 0 else None
+    # 深回撤时 MA60/MA200 的 20 日斜率可能仍是上涨惯性（如 8 月低点起算），
+    # 不能据此把已跌去 30% 以上的票继续叫「上涨·中继回调」。
+    deep_dd = dd is not None and dd <= MARKUP_MAX_DD
     markup_ok = (vm.get("200") is not None and vm["200"] > 0
                  and sl["ma60_20d"] is not None and sl["ma60_20d"] >= 5
-                 and sl["ma200_20d"] is not None and sl["ma200_20d"] > 0)
+                 and sl["ma200_20d"] is not None and sl["ma200_20d"] > 0
+                 and not deep_dd)
     holding_break = bool((m.get("prior_range") or {}).get("above"))
-    weak = bool((m.get("failure") or {}).get("active"))
+    failure = m.get("failure") or {}
+    weak = bool(failure.get("active"))
+
+    # 有效需求：SOS/JOC 且其后没有收盘跌破该日低点；旧信号不算。
+    demand = [e for e in ev if e.get("type") in ("sos", "joc") and not e.get("failed")]
+    last_demand = None
+    demand_age = None
+    if demand:
+        with_idx = [e for e in demand if e.get("idx") is not None]
+        if with_idx:
+            last_demand = max(with_idx, key=lambda e: e["idx"])
+            if today_idx is not None:
+                demand_age = today_idx - last_demand["idx"]
+        else:  # 兼容精简事件（无 idx）的调用方
+            last_demand = demand[-1]
 
     # ① 派发：长期高位 + 抢购高潮 + 高潮之后的转弱。高位是前提，避免把底部反弹误判派发。
     # 收盘仍站在刚突破的区间高之上、且上涨段条件已成立时，不因本分支先写而盖过上涨。
+    # 2026-12-17 老罗拍板（ATEN 12/8 案）：派发还须「上涨结构已坏」。
+    #   上涨段条件成立（站上 MA200、MA60/MA200 双上行、未深回撤）且收盘仍在上行的
+    #   MA20 之上 ⇒ 高位「抢购高潮 + 其后 SOW/低量反抽」只是主升中的震荡回踩，
+    #   不得判派发（否则 RANGE_HIGH_MIN_AGE 把趋势新高读成高潮，任何回踩都被锁成派发）。
+    _ma20 = m["ma"].get("20")
+    structure_held = bool(markup_ok and _ma20 and m["close"] > _ma20
+                          and (sl.get("ma20_5d") or 0) > 0)
     if (pos is not None and pos >= 70 and "bc" in ev_type and weak
-            and not (markup_ok and holding_break)):
-        sub = "低量反抽" if (today_vr is not None and today_vr < 1.3) else "弱势测试"
-        why = ("250日区间高位 %.1f%% + 出现抢购高潮 + %s；今日量比 %s ⇒ 派发区反抽"
-               % (pos, "连续阴线/SOW" if m["down_streak10"] >= 4 or "sow" in ev_type else "反抽缩量",
-                  today_vr))
+            and not (markup_ok and holding_break) and not structure_held):
+        parts = []
+        if failure.get("sow"):
+            parts.append("放量转弱(SOW)")
+        if (failure.get("streak") or 0) >= 4:
+            parts.append("连续%d根阴线" % failure["streak"])
+        if failure.get("low_volume"):
+            parts.append("低量反抽")
+        if not parts:
+            parts.append("高潮后转弱")
+        if failure.get("low_volume"):
+            sub = "低量反抽"
+        elif failure.get("sow"):
+            sub = "放量转弱"
+        else:
+            sub = "连续阴线"
+        why = ("250日区间高位 %.1f%% + 出现抢购高潮 + 其后%s；今日量比 %s ⇒ 派发区反抽"
+               % (pos, "、".join(parts), today_vr))
         anchors = [
             _anchor("前高", r250["hi"], "放量(量比>1.5)站上 ⇒ 改判上涨中继二次测试"),
             _anchor("区间低", r250["lo"], "收盘跌破 ⇒ 进入下跌段"),
@@ -356,18 +529,43 @@ def classify(m):
                 "why": why, "evidence": {"pos250": pos, "bc": True, "today_vr": today_vr},
                 "anchors": anchors}
 
-    # ② 吸筹：长期低位 + 年线仍下行/走平 + 需求信号 + 当下处在回踩/贴线状态
-    sos = ev_type & {"sos", "joc"}
-    # retest 由三个独立条件之一触发；文案须按实际触发原因如实说明，
-    # 不能硬编码成「跌=缩量回踩 / 否则=贴年线」（长下影触发时会误报贴年线）。
+    # ①b 顶部形态派发：无抢购高潮的磨顶/看跌吞没，靠「缩量反抽失败」确认。
+    pat = m.get("distribution_pattern") or {}
+    if pat.get("active"):
+        kind = pat["kind"]
+        sub = "%s后缩量反抽" % kind
+        why = ("%s %s(量比%s)出现在250日高位%.0f%% + 其后反抽量仅%s倍柱量、"
+               "未放量站上柱高%s ⇒ 派发区反抽失败"
+               % (kind, pat["supply_date"], pat["supply_vr"], pat["pos_at_supply"],
+                  pat["rebound_vr"], pat["supply_high"]))
+        anchors = [
+            _anchor("派发柱高", pat["supply_high"], "放量收盘站上 ⇒ 派发失败，改判上涨中继"),
+            _anchor("60日低", r60["lo"], "收盘跌破 ⇒ 派发确认，进入下跌段"),
+        ]
+        return {"stage": "distribution", "sub": sub, "phase": "peak",
+                "why": why, "evidence": dict(pat), "anchors": anchors}
+
+    # ② 吸筹：长期低位 + 年线仍下行/走平 + 有效需求信号 + 当下处在回踩/测试状态
+    # retest 由三个独立条件之一触发；文案须按实际触发原因如实说明，不能硬编码。
+    # 当日自身是放量转弱（SOW，且非同日 Spring）时，不算建设性回踩。
     chg_down = (m["today"]["chg"] is not None and m["today"]["chg"] < 0)
     near_ma200 = (vm.get("200") is not None and abs(vm["200"]) <= 5)
     low_shadow_retest = (m["today"]["low_shadow"] is not None
                          and m["today"]["low_shadow"] >= 1.5)
-    retest = chg_down or near_ma200 or low_shadow_retest
-    if (pos is not None and pos <= 45 and sos
+    today_sow = any(e.get("type") == "sow" and e.get("idx") == today_idx for e in ev)
+    today_spring = any(e.get("type") == "spring" and e.get("idx") == today_idx for e in ev)
+    retest = ((chg_down or near_ma200 or low_shadow_retest)
+              and not (today_sow and not today_spring))
+    if (pos is not None and pos <= 45 and demand and not markup_ok
             and sl["ma200_20d"] is not None and sl["ma200_20d"] <= 0.5 and retest):
-        sub = "JOC回踩" if ("joc" in ev_type or "sos" in ev_type) else "底部震荡"
+        if demand_age is None:
+            sub = "JOC回踩"
+        elif demand_age == 0:
+            sub = "需求信号当日"
+        elif demand_age <= 15:
+            sub = "JOC回踩"
+        else:
+            sub = "底部震荡"
         _rt = []
         if chg_down:
             _rt.append("今日收跌%.2f%%回踩" % abs(m["today"]["chg"]))
@@ -375,13 +573,23 @@ def classify(m):
             _rt.append("贴近年线(乖离%+.1f%%)" % vm["200"])
         if low_shadow_retest:
             _rt.append("今日长下影%.2f%%探底" % m["today"]["low_shadow"])
-        why = ("250日区间低位 %.1f%% + 年线斜率 %+.2f%%仍下行 + 出现%s + %s"
-               " ⇒ 吸筹区需求确认/回踩测试"
-               % (pos, sl["ma200_20d"], "SOS/JOC放量", "、".join(_rt)))
-        anchors = [
-            _anchor("MA200", m["ma"]["200"], "收盘有效跌破 ⇒ 突破作废，退回吸筹区重数"),
-            _anchor("区间高", r250["hi"], "放量突破且站稳 ⇒ 转上涨段"),
-        ]
+        if demand_age == 0:
+            tail = "吸筹区需求信号当日确认"
+        elif demand_age is None or demand_age <= 15:
+            tail = "吸筹区需求确认/回踩测试"
+        else:
+            tail = "吸筹区底部震荡（需求信号已 %d 日）" % demand_age
+        slope_cn = "仍下行" if sl["ma200_20d"] <= 0 else "已走平/微升"
+        why = ("250日区间低位 %.1f%% + 年线斜率 %+.2f%%%s + 出现有效%s放量 + %s ⇒ %s"
+               % (pos, sl["ma200_20d"], slope_cn, "SOS/JOC", "、".join(_rt), tail))
+        demand_low = last_demand.get("low") if last_demand else None
+        if vm.get("200") is not None and vm["200"] > -5:
+            a1 = _anchor("MA200", m["ma"]["200"], "收盘有效跌破 ⇒ 突破作废，退回吸筹区重数")
+        elif demand_low is not None:
+            a1 = _anchor("需求日低点", demand_low, "收盘跌破 ⇒ 需求失败，退回吸筹区重数")
+        else:
+            a1 = _anchor("MA200", m["ma"]["200"], "收盘有效跌破 ⇒ 突破作废，退回吸筹区重数")
+        anchors = [a1, _anchor("区间高", r250["hi"], "放量突破且站稳 ⇒ 转上涨段")]
         return {"stage": "accumulation", "sub": sub, "phase": "trough",
                 "why": why, "evidence": {"pos250": pos, "ma200_slope": sl["ma200_20d"],
                                          "sos": True}, "anchors": anchors}
@@ -403,20 +611,21 @@ def classify(m):
                 "why": why, "evidence": {"vs_ma200": vm["200"], "ma60_slope": sl["ma60_20d"],
                                          "drawdown": dd}, "anchors": anchors}
 
-    # ④ 下跌：低位 + 年线陡峭下行，且没有需求信号
+    # ④ 下跌：低位 + 年线陡峭下行，且没有仍有效的需求信号
     if (pos is not None and pos <= 40 and sl["ma200_20d"] is not None
-            and sl["ma200_20d"] <= -2 and not sos):
+            and sl["ma200_20d"] <= -2 and not demand):
         return {"stage": "markdown", "sub": "持续走弱", "phase": "contraction",
-                "why": "250日低位 %.1f%% + 年线斜率 %+.2f%%陡峭下行 + 无需求信号" % (pos, sl["ma200_20d"]),
+                "why": "250日低位 %.1f%% + 年线斜率 %+.2f%%陡峭下行 + 无有效需求信号" % (pos, sl["ma200_20d"]),
                 "evidence": {"pos250": pos, "ma200_slope": sl["ma200_20d"]},
                 "anchors": [_anchor("MA20", m["ma"]["20"], "放量站上 ⇒ 转过渡/吸筹观察")]}
 
+    dd_note = ("；距60日高回撤%.1f%%已超-30%%，不标上涨" % dd) if deep_dd else ""
     return {"stage": "transition", "sub": None, "phase": "transition",
-            "why": ("无主导结构：pos250=%s%%，MA200斜率=%s%%，MA60斜率=%s%%，事件=%s"
+            "why": ("无主导结构：pos250=%s%%，MA200斜率=%s%%，MA60斜率=%s%%，事件=%s%s"
                     % (pos, sl["ma200_20d"], sl["ma60_20d"],
-                       ",".join(sorted(ev_type)) or "无")),
+                       ",".join(sorted(ev_type)) or "无", dd_note)),
             "evidence": {"pos250": pos, "ma200_slope": sl["ma200_20d"],
-                         "ma60_slope": sl["ma60_20d"]}, "anchors": []}
+                         "ma60_slope": sl["ma60_20d"], "drawdown": dd}, "anchors": []}
 
 
 def stage_of(bars, code=None, name=None):
