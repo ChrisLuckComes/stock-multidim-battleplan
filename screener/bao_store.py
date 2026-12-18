@@ -4,7 +4,14 @@
 
 ⚠ 源兜底（2026-10-19 老罗拍板）：本机出网不通 baostock 时，refresh 自动降级腾讯
 前复权(qfq)源，不会被单源卡死。baostock 登录带 8s 超时探针，超时/失败即切腾讯。
-源选择：--source auto(默认, baostock→腾讯) / baostock(强制) / tencent(强制)。
+源选择：--source auto(默认, baostock→腾讯) / baostock(强制) / tencent(强制) / akshare(强制)。
+
+⚑ akshare 盘后源（2026-12-17 老罗「接入 akshare 作为 A 股盘后源，和 baostock 互补」）：
+  适配层 `screener/ak_store.py`（东财 em → 腾讯 tx → 新浪 sina 自动降级；前复权与
+  baostock adjustflag='2' 同口径）。互补点：① 北交所（baostock 无 bj）改走 akshare；
+  ② baostock 登录超时/失败 → 先降 akshare 再落腾讯；③ 当日 bar 补齐（ensure_today_bars）
+  腾讯合成仍失败的票，用 akshare 日线再试一次。
+  开关 ASH_AK_FALLBACK：默认开，设 "0" 关掉上述「自动」互补；显式 --source akshare 不受限。
 
 ⚠ 轻量增量（2026-10-19 老罗拍板）：基础数据已存在时，腾讯源**不重拉 800 天历史**，
 只复核最近 ~45 自然日 qfq 尾段（抓除权漂移）+ 分钟线合成「今日 1 根」补缺 →
@@ -42,6 +49,7 @@ Sequoia-X 默认用**后复权**，照抄会让历史价位整体漂移，结构
   python screener/bao_store.py --refresh --full         # 全量重拉（首次/修复）
   python screener/bao_store.py --refresh --limit 300    # 只更新前 300 只（试跑）
   python screener/bao_store.py --refresh --source tencent   # 强制腾讯前复权源
+  python screener/bao_store.py --refresh --source akshare   # 强制 akshare 盘后源（沪深京）
   python screener/bao_store.py --stat                   # 库内统计
 
 北交所（8xxxxx / 920）：baostock 没有这个市场。清单不再因「30% 未覆盖」丢掉；
@@ -99,6 +107,44 @@ TXDAY_LAST_TS = [0.0]
 TXDAY_LOOKBACK = 15
 TXDAY_LOOKAHEAD = 5
 TXDAY_COUNT = 40
+# ⚑ akshare 盘后源全局限速（2026-12-17）：跨线程的最小请求间隔（秒）。akshare 内部
+#   无节流，东财/腾讯/新浪都对高频敏感 ⇒ 统一在这里压到 ~10 只/秒，宁可慢也不封。
+AK_THROTTLE = float(os.environ.get("AK_THROTTLE", "0.10") or 0.10)
+AK_THROTTLE_LOCK = threading.Lock()
+AK_LAST_TS = [0.0]
+
+
+def _ak_store():
+    """惰性拿 akshare 适配模块（`screener/ak_store.py`，不 import akshare 本身）。"""
+    try:
+        from screener import ak_store as _m
+        return _m
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _ak_available():
+    m = _ak_store()
+    try:
+        return bool(m is not None and m.available())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _ak_fallback_enabled():
+    """自动互补开关（默认开）：baostock 挂了降 akshare、北交所走 akshare、当日 bar 兜底。"""
+    return os.environ.get("ASH_AK_FALLBACK", "1") != "0"
+
+
+def _ak_throttle():
+    """akshare 全局限速（跨线程）：保证相邻两次取数间隔 ≥ AK_THROTTLE 秒。"""
+    if AK_THROTTLE <= 0:
+        return
+    with AK_THROTTLE_LOCK:
+        wait = AK_THROTTLE - (time.time() - AK_LAST_TS[0])
+        if wait > 0:
+            time.sleep(wait)
+        AK_LAST_TS[0] = time.time()
 
 
 # ────────────────────────────── 代码工具 ──────────────────────────────
@@ -203,8 +249,12 @@ def bao_login_safe(timeout=8):
 
     返回已登录的 bs 模块；超时（线程未结束）或登录失败返回 None —— 交由腾讯源兜底，
     绝不让整条刷新卡在 baostock 登录上（2026-10-19 本机出网不通，原 refresh 挂 50min）。
+    baostock 是可选依赖：没装同样返 None（2026-12-17，交给 akshare/腾讯互补），不抛错。
     """
-    import baostock as _bs
+    try:
+        import baostock as _bs
+    except ImportError:
+        return None
     holder = {}
 
     def _do():
@@ -847,6 +897,36 @@ def ensure_today_bars(conn, target=None, codes=None, workers=6, verbose=True,
         failed = still
         conn.commit()
 
+    # ── akshare 兜底（2026-12-17）：腾讯合成仍补不到的，用 akshare 日线再试一次 ──
+    # 互补点：baostock/腾讯分钟线对新股、北交所、源端抖动漏票时，akshare 日线（前复权，
+    # 当日 bar 与实价一致）可直接补出该日 1 根；仍补不到的继续走原「成片失败等待」逻辑。
+    if failed and _ak_fallback_enabled():
+        ak = _ak_store()
+        if ak is not None and ak.available():
+            before = filled
+            still = []
+            deadline = time.time() + 60
+            for code in failed:
+                if time.time() > deadline:
+                    still.extend(failed[len(still):])
+                    break
+                try:
+                    _ak_throttle()
+                    bars = ak.fetch_daily_ak(code, start=target, end=target)
+                    tb = bars[-1] if bars and bars[-1].get("d") == target else None
+                except Exception:  # noqa: BLE001
+                    tb = None
+                if tb and not is_flat_placeholder_bar(tb):
+                    save_bars(conn, code, [tb])
+                    filled += 1
+                else:
+                    still.append(code)
+            failed = still
+            conn.commit()
+            if verbose:
+                print("  akshare 兜底当日 bar：补到 %d 只，仍缺 %d 只"
+                      % (filled - before, len(failed)), flush=True)
+
     # 仍成片失败：仅「补今日 bar（收盘会话）」才值得等限流窗口；盘中补历史日等也白等。
     if len(failed) > FILL_BURST_MIN and target == _today_bj():
         if verbose:
@@ -1190,9 +1270,11 @@ def refresh_bars(conn, codes=None, full=False, limit=None, start=DEFAULT_START,
     workers>1 走多进程（每个进程独立 login baostock），首次回填提速约 N 倍。
 
     source:
-      auto     → 优先 baostock；登录超时/失败自动降级腾讯前复权（默认，避免单源卡死）
+      auto     → 优先 baostock；登录超时/失败自动降级 akshare（装了且 ASH_AK_FALLBACK≠0），
+                 再落腾讯前复权（默认，避免单源卡死）
       baostock → 强制 baostock，不可用直接报错
       tencent  → 强制腾讯前复权（本机出网不通 baostock 时用；见 AGENTS.md 1h）
+      akshare  → 强制 akshare 盘后源（screener/ak_store.py：em→tx→sina；沪深京全覆盖）
     """
     if codes is None:
         codes = all_codes(conn)
@@ -1204,18 +1286,27 @@ def refresh_bars(conn, codes=None, full=False, limit=None, start=DEFAULT_START,
     end = _today_bj()
     t0 = time.time()
     workers = max(1, int(workers or 1))
+    source0 = source
 
-    # ── 源选择：baostock 不可用时自动降级腾讯前复权源（避免单源卡死）──
+    # ── 源选择：baostock 不可用时自动降级 akshare → 腾讯前复权源（避免单源卡死）──
     bs_module = None
     if source in ("auto", "baostock"):
         bs_module = bao_login_safe()
         if bs_module is None:
             if source == "baostock":
                 raise RuntimeError("baostock 不可用且已强制 --source baostock")
-            source = "tencent"
-            if verbose:
-                print("⚠ baostock 登录超时/失败（本机出网不通）→ 自动降级腾讯前复权源",
-                      flush=True)
+            if _ak_available() and _ak_fallback_enabled():
+                source = "akshare"
+                if verbose:
+                    print("⚠ baostock 登录超时/失败（本机出网不通）→ 自动降级 akshare 盘后源",
+                          flush=True)
+            else:
+                source = "tencent"
+                if verbose:
+                    print("⚠ baostock 登录超时/失败（本机出网不通）→ 自动降级腾讯前复权源",
+                          flush=True)
+    if source == "akshare" and source0 == "akshare" and not _ak_available():
+        raise RuntimeError("akshare 未安装或不可用（pip install akshare）且已强制 --source akshare")
     if verbose:
         print("刷新源：%s" % source)
 
@@ -1225,18 +1316,53 @@ def refresh_bars(conn, codes=None, full=False, limit=None, start=DEFAULT_START,
                                         verbose=verbose, progress=progress, workers=workers),
             verbose=verbose)
 
-    # 北交所不进 baostock（该源无 bj）。沪深列表原样走下面的增量，不改登录/重叠校验。
+    if source == "akshare":
+        res = _refresh_bars_akshare(conn, codes, full=full, start=start, end=end,
+                                    verbose=verbose, progress=progress, workers=workers)
+        failed = list(res.pop("failed_codes", None) or [])
+        # 仅 auto 降级来的才把仍失败的票再交腾讯（显式 --source akshare 如实报缺不越俎）
+        if failed and source0 == "auto":
+            if verbose and failed:
+                print("  akshare 仍缺 %d 只 → 腾讯前复权兜底" % len(failed), flush=True)
+            res = _merge_refresh_stat(res, _refresh_bars_tencent(
+                conn, [(c, "") for c in failed], full=full, start=start, end=end,
+                verbose=verbose, progress=progress, workers=min(workers, 4),
+                mark_source=False))
+        return _finalize_today_bars(conn, res, verbose=verbose)
+
+    # 北交所不进 baostock（该源无 bj）。有 akshare 时优先 akshare（支持 bj、与 baostock
+    # 同前复权口径），仍失败或没装 akshare 才落腾讯 newfqkline。
     bj_codes, codes = _partition_bj(codes)
     bj_stat = {"ok": 0, "skip": 0, "refetch": 0}
     if bj_codes:
-        if verbose:
-            print("北交所 %d 只：baostock 无该市场，改走腾讯前复权" % len(bj_codes),
-                  flush=True)
-        bj_stat = _refresh_bars_tencent(
-            conn, bj_codes, full=full, start=start, end=end,
-            verbose=verbose, progress=progress, workers=min(workers, 4),
-            mark_source=False)
-        bj_stat = dict(bj_stat, bj=len(bj_codes))
+        if _ak_available() and _ak_fallback_enabled():
+            if verbose:
+                print("北交所 %d 只：baostock 无该市场，改走 akshare 前复权源" % len(bj_codes),
+                      flush=True)
+            bj_res = _refresh_bars_akshare(conn, bj_codes, full=full, start=start, end=end,
+                                           verbose=verbose, progress=progress,
+                                           workers=min(workers, 4), mark_source=False)
+            failed_bj = list(bj_res.pop("failed_codes", None) or [])
+            bj_stat = {"ok": bj_res.get("ok", 0), "skip": bj_res.get("skip", 0),
+                       "refetch": bj_res.get("refetch", 0)}
+            if failed_bj:
+                if verbose:
+                    print("  akshare 仍缺 %d 只北交所 → 腾讯前复权兜底" % len(failed_bj),
+                          flush=True)
+                bj_stat = _merge_refresh_stat(bj_stat, _refresh_bars_tencent(
+                    conn, [(c, "") for c in failed_bj], full=full, start=start, end=end,
+                    verbose=verbose, progress=progress, workers=min(workers, 4),
+                    mark_source=False))
+            bj_stat["bj"] = len(bj_codes)
+        else:
+            if verbose:
+                print("北交所 %d 只：baostock 无该市场，改走腾讯前复权" % len(bj_codes),
+                      flush=True)
+            bj_stat = _refresh_bars_tencent(
+                conn, bj_codes, full=full, start=start, end=end,
+                verbose=verbose, progress=progress, workers=min(workers, 4),
+                mark_source=False)
+            bj_stat = dict(bj_stat, bj=len(bj_codes))
     if not codes:
         try:
             import baostock as _bs
@@ -1459,6 +1585,106 @@ def _refresh_bars_mp(conn, codes, full=False, start=DEFAULT_START, workers=6,
         print("日线刷新完成(多进程×%d)：写入%d 跳过%d  用时%.0fs"
               % (workers, ok, skip, time.time() - t0), flush=True)
     return {"ok": ok, "skip": skip, "refetch": refetch}
+
+
+def _refresh_bars_akshare(conn, codes, full=False, start=DEFAULT_START, end=None,
+                          verbose=True, progress=200, workers=3, mark_source=True):
+    """akshare 盘后源刷新（前复权 = baostock adjustflag='2' 同口径，沪深京全覆盖）。
+
+    ⚑ 2026-12-17 接入（老罗「akshare 作为 A 股盘后源，和 baostock 互补」）：
+      · 增量语义与 baostock 路径一致：从「库内末根 − OVERLAP_DAYS」起拉；
+        重叠区收盘差 > DIFF_TOL ⇒ 除权导致前复权漂移 ⇒ 该票整票全量重拉；
+      · 并发：线程池（akshare 是纯 HTTP + pandas，I/O 密集）；全局限速 `_ak_throttle`；
+      · 返回 dict 带 `failed_codes`（取不到/重拉失败的票），供 auto 模式落腾讯兜底。
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    ak = _ak_store()
+    if ak is None:
+        raise RuntimeError("akshare 适配模块不可用（screener/ak_store.py 缺失）")
+    end = end or _today_bj()
+    t0 = time.time()
+    nw = max(1, int(workers or 1))
+    plan = []          # [(code, fetch_start, need_full)]
+    for item in codes:
+        code = item[0] if isinstance(item, tuple) else item
+        md = max_date(conn, code)
+        if full or md is None:
+            plan.append((code, start, True))
+        else:
+            s = (datetime.date.fromisoformat(md)
+                 - datetime.timedelta(days=OVERLAP_DAYS)).isoformat()
+            plan.append((code, max(start, s), False))
+    ok = skip = refetch = 0
+    failed_codes = []
+    if not plan:
+        return {"ok": 0, "skip": 0, "refetch": 0, "failed_codes": [], "source": "akshare"}
+
+    def _fetch(code, s):
+        _ak_throttle()
+        try:
+            return code, ak.fetch_daily_ak(code, start=s, end=end)
+        except Exception:  # noqa: BLE001
+            return code, []
+
+    results = {}
+    done = 0
+    try:
+        with ThreadPoolExecutor(max_workers=nw) as ex:
+            futs = [ex.submit(_fetch, c, s) for c, s, _ in plan]
+            for fut in as_completed(futs):
+                try:
+                    code, bars = fut.result()
+                except Exception:  # noqa: BLE001
+                    code, bars = None, []
+                if code:
+                    results[code] = bars
+                done += 1
+                if verbose and progress and done % progress == 0:
+                    print("  拉取(akshare) %d/%d  用时%.0fs"
+                          % (done, len(plan), time.time() - t0), flush=True)
+    except Exception as e:  # noqa: BLE001
+        if verbose:
+            print("⚠ akshare 并发拉取异常 %r，已尽力入库" % e, flush=True)
+
+    for code, s, need_full in plan:
+        bars = results.get(code) or []
+        try:
+            if not bars:
+                skip += 1
+                failed_codes.append(code)
+                continue
+            if not need_full and _overlap_mismatch(conn, code, bars):
+                # 除权 → 前复权全历史漂移：整票全量重拉（只重拉这一只）
+                full_bars = ak.fetch_daily_ak(code, start=start, end=end)
+                if full_bars and len(full_bars) >= MIN_BARS:
+                    save_bars(conn, code, full_bars)
+                    refetch += 1
+                    ok += 1
+                else:
+                    skip += 1
+                    failed_codes.append(code)
+                continue
+            if need_full and len(bars) < MIN_BARS:
+                # 次新/长期停牌：源端本就不到 60 根，不算源故障（不交腾讯兜底）
+                skip += 1
+                continue
+            save_bars(conn, code, bars)
+            ok += 1
+        except Exception as e:  # noqa: BLE001
+            skip += 1
+            if verbose:
+                print("ERR %s %r" % (code, e))
+    conn.commit()
+    meta_set(conn, "bars_updated", _today_bj())
+    if mark_source:
+        meta_set(conn, "bars_source", "akshare")
+    if verbose:
+        print("日线刷新完成(akshare 前复权·并发%d)：写入%d 跳过%d 全量重拉%d 仍缺%d  用时%.0fs"
+              % (nw, ok, skip, refetch, len(failed_codes), time.time() - t0), flush=True)
+        if failed_codes:
+            print("  ⚠ akshare 取不到（例）：%s" % ", ".join(failed_codes[:10]), flush=True)
+    return {"ok": ok, "skip": skip, "refetch": refetch,
+            "failed_codes": failed_codes, "source": "akshare"}
 
 
 def _partition_bj(codes):

@@ -12,6 +12,14 @@ python rule123.py CF --data data/cf.json
 python fetch/snapshot_from_tdx.py raw_tdx.json --out data/301015.json   # 通达信 tdx_kline 返回 → 统一快照（rule123/probe 都吃它）
 python fetch/snapshot_from_tdx.py --batch raw_multi.json                 # 批量：一段含多个 tdx 返回的文本 → data/tdx/<code>.json
 python bars_source.py --stat                                      # 看数据缓存命中 / 市场时钟 / 清理：--clear
+python hithink_api.py ping                                      # 同花顺金融数据自检（key 在 .env.local）
+python hithink_api.py quote 600519 000001                       # 行情快照（同花顺官方口径）
+python hithink_api.py kline 600519 --start 2026-06-01 --end 2026-12-17 --adjust none
+python hithink_api.py search 茅台 --limit 5                     # 代码 / 中文名消歧
+python hithink_api.py valuation 600519,000001                   # PE/PB/PS/PCF 快照
+python hithink_api.py limit-up --size 20                        # 涨停池（也支持 limit-down / limit-break / ladder）
+python screener/ak_store.py 600519 920522 --start 2026-12-01   # akshare 盘后日线（em→tx→sina 自动降级）
+python screener/bao_store.py --refresh --source akshare           # 全市场前复权库走 akshare（与 baostock 互补）
 python watch/watch_cn.py --snap-dir data/tdx                            # 复盘全离线：只吃 Agent 落的快照
 python rule123.py 300207 --data data/300207.json --eod --out out.json
 python probe_intraday.py 002961 --qty 1500                    # 收盘后：次日预案单 + 次级观察位
