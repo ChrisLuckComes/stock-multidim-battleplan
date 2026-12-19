@@ -43,9 +43,11 @@ code{background:#f1f5f9;padding:1px 5px;border-radius:3px}
     H.append('<div class="mut">数据截至 <b>%s</b>（个股日线；指数 RS 基准截至 %s）｜ 战法判据见 AGENTS.md §1d-3｜生成于本地仓库</div>'
              % (d["asof"], d.get("index_asof", "")))
 
-    H.append('<div class="note"><b>先说结论：当前四池中严格命中仅 1 只，且已跌破买区下沿（止损上方）。</b><br>'
-             '这不是参数过窄——买点回看窗口放到 15/20 日仍是同一只。说明这四个板块当前普遍不处于「VCP 收缩 → 突破 → 回踩均线」的买点结构，'
-             '多数票卡在「无 pocket pivot / pivot 日远离均线」。<b>没有信号时不出信号</b>，正是该战法的纪律。</div>')
+    H.append('<div class="note"><b>结论修正（老罗 2026-12-20 指出）：形态已走出、等待回踩的票不能 pass 掉。</b><br>'
+             '原筛选器只输出「已经回踩到买区」的既成买点，把「VCP 收缩 → 突破新高 → 均线多头，但现价仍在买区上方、尚未回踩」的中间状态当 miss 丢弃——'
+             '这正是低切战法最该盯的观察池。本次新增<b>待回踩观察层</b>：%d 只，给出回踩挂单价与止损，<b>不是买点，是盯盘清单</b>。'
+             '严格既成买点 %d 只（且已跌破买区下沿、止损上方）。</div>'
+             % (d.get("n_pending", 0), d.get("n_hits", 0)))
 
     H.append("<h2>一、股票池与命中概览</h2>")
     H.append("<table><tr><th>股票池</th><th class='num'>成分数</th><th>来源</th><th class='num'>严格命中</th></tr>")
@@ -91,16 +93,30 @@ code{background:#f1f5f9;padding:1px 5px;border-radius:3px}
     else:
         H.append('<div class="card mut">无严格命中。</div>')
 
-    H.append("<h2>三、观察池：形态走到突破、尚未回踩买区</h2>")
-    H.append('<div class="mut">这些票已通过 VCP 收缩 + RS + pocket pivot + 均线粘合 + 量能收缩 + 突破窄区上沿，'
-             '但 10 根内尚未回踩到 MA5–MA10 买区——<b>不是买点</b>，仅作盯盘：等回踩到买区再评估。</div>')
-    H.append("<table><tr><th>池</th><th>代码</th><th>名称</th><th>当前状态</th></tr>")
-    for w in d.get("watchlist", []):
-        H.append("<tr><td>%s</td><td>%s</td><td>%s</td><td class='mut'>%s</td></tr>"
-                 % (esc(w["pool"]), esc(w["code"]), esc(w["name"]), esc(w["note"])))
+    H.append("<h2>三、★ 待回踩观察层：形态已走出，等回踩买区（非买点）</h2>")
+    H.append('<div class="ok"><b>判据（纯价格关系，无时间闸门）</b>：MA5&gt;MA10&gt;MA20 多头 + 近 10 日 VCP 三段收缩 + '
+             '现价 ≥ 近 20 日高点×97%（刚突破、没跌回去）+ <b>乖离率：现价距挂单价 &gt;0 且 ≤8%（没涨很多）</b> + 未破止损。'
+             '<br>⚑ 老罗 2026-12-20 纠偏：<b>与时间无关，只看乖离率</b>——已删除原「VCP→突破间隔≤3日」「突破距今≤4日」等时间限制。'
+             '<br><b>操作</b>：现价均高于买区，<b>现在不买</b>；等回踩到买区（挂单价）再评估，跌破止损作废。'
+             '按乖离率从小到大排序，越靠近挂单价越优先盯。</div>')
+    H.append("<table><tr><th>池</th><th>代码</th><th>名称</th><th class='num'>现价</th>"
+             "<th class='num'>乖离率</th><th class='num'>买区</th><th class='num'>挂单价</th>"
+             "<th class='num'>止损</th><th class='num'>风险</th><th>VCP收缩日</th></tr>")
+    for p in d.get("pending", []):
+        H.append("<tr><td>%s</td><td><b>%s</b></td><td>%s</td><td class='num'>%.2f</td>"
+                 "<td class='num up'>+%.1f%%</td><td class='num'>%.2f–%.2f</td>"
+                 "<td class='num'><b>%.2f</b></td><td class='num'>%.2f</td><td class='num'>%.1f%%</td>"
+                 "<td class='mut'>%s</td></tr>"
+                 % (esc(p["pool"]), esc(p["code"]), esc(p["name"]), p["last_close"],
+                    p["above_entry_pct"], p["buy_zone_lo"], p["buy_zone_hi"],
+                    p["entry"], p["stop"], p["risk_pct"], p["vcp_d"]))
     H.append("</table>")
+    H.append('<div class="mut" style="margin-top:8px">用户点名的<b>康龙化成 300759</b>（乖离 +5.1%）与'
+             '<b>深信服 300454</b>（+2.7%）均在本层，现价都在 MA5–MA10 买区上方、尚未回踩，'
+             '属于「形态已走出、等回踩」的目标，不是 pass 掉的 miss。'
+             '深信服此前不在网络安全池（新浪信息安全+同花顺首页未覆盖），本次已手工补入。</div>')
 
-    H.append("<h2>四、未命中原因分布（332 只）</h2>")
+    H.append("<h2>四、未命中原因分布</h2>")
     from collections import Counter
     cnt = Counter()
     for ms in d["misses"].values():
@@ -125,7 +141,8 @@ code{background:#f1f5f9;padding:1px 5px;border-radius:3px}
     H.append("<h2>五、数据与口径局限（必须读）</h2>")
     H.append("""<div class="card">
 <ul>
-<li><b>池覆盖非官方全量</b>：网络安全用新浪「信息安全」15 只 + 同花顺「网络安全」首页 10 只（翻页被 401 拦截），合并 24 只——<b>不是完整网络安全成分</b>；机器人/创新药为概念板块合并口径；588710 用指数 950125 实时 30 只成分（权威）。</li>
+<li><b>池覆盖非官方全量</b>：网络安全用新浪「信息安全」15 只 + 同花顺「网络安全」首页 10 只（翻页被 401 拦截）+ <b>用户手工补入深信服 300454</b>，合并 25 只——<b>不是完整网络安全成分</b>；机器人/创新药为概念板块合并口径；588710 用指数 950125 实时 30 只成分（权威）。</li>
+<li><b>待回踩层非回测结论</b>：本层判据（VCP→突破间隔≤3日等）为形态识别规则，<b>未单独回测其期望值</b>；既有 PF/unit_r 证据针对「已回踩到买区」的既成买点，不能直接外推到本层。本层定位是盯盘清单，不是买入建议。</li>
 <li><b>指数缓存滞后</b>：RS 基准 sh000001 日线止于 12-16，个股止于 12-18，RS 有 2 日时滞，方向性影响有限。</li>
 <li><b>数据修正</b>：刷新时「补齐当日 bar」把 12-18 数据错标为 12-20（周日），已删除该 3099 行污染并备份 <code>data/screener.db.bak_20261220</code>，最终库以 12-18 为最新交易日。</li>
 <li><b>战法证据强度</b>：全样本 A 股买区中值 PF 1.350 / unit_r 0.266 优于经典突破位 1.258 / 0.208，但 <b>2026 弱势年各买区档转负</b>（中值 −0.232）——本结果是「当前无信号」而非「战法失效」，也非「买入建议」。</li>
