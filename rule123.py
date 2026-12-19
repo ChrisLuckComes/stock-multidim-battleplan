@@ -6041,6 +6041,14 @@ def plan_entry(bars, ev, sym=None, *, market_regime_enabled=False, regime_index=
     except Exception:
         pass
     result = attach_higher_ride(result, bars)
+    # ★ VCP 低切增强档（老罗 2026-12-19）：挂 `result["vcp_pullback"]` 字段，
+    #   不改 mode / recommend / 主买区。A股 PF2.02 vs 经典突破 1.258（n=2218），
+    #   但区内低切（图注 212）已证伪，故只实现「突破后回踩 MA10」这一档。
+    try:  # 形态模块异常不影响主链
+        from gates.vcp_pullback import attach as _vcp_attach
+        result = _vcp_attach(result, bars)
+    except Exception:
+        pass
     # ⚑ 买区区间归一化（2026-10-19）：各买法给 buy_zone 时直接取
     #   primary_lo=止损锚 / primary_hi=均线锚，**没有 min/max 保护**。
     #   当均线锚低于止损锚（如 002244 流星砸坑：MA5 9.02 < 坑底 9.21）会出现
