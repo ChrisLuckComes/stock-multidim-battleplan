@@ -238,6 +238,42 @@ def plan_B2(bars, s):
     return None
 
 
+def _plan_b2_zone(bars, s, cfg):
+    """★ 买区族（老罗 2026-12-19 修正：买点不钉死，MA5–MA10 附近及上方一些都可接受）。
+
+    cfg 决定限价买区上沿；触及即成交在**上沿**（保守，不高估成本优势）：
+      z10    = MA10
+      zmid   = (MA5+MA10)/2
+      z5     = MA5
+      z5u1   = MA5×1.01
+      z5u2   = MA5×1.02
+    触发：low<=上沿 且 收盘仍站前阻力×0.98 上方；止损 = 回踩段低点−0.5ATR（≥1ATR）。
+    """
+    t, hi, atr = s["t"], s["zone_hi"], s["atr"]
+    k = None
+    for j in range(t + 1, min(t + 30, len(bars))):
+        if bars[j]["c"] > hi:
+            k = j
+            break
+    if k is None:
+        return None
+    closes = [b["c"] for b in bars]
+    for j in range(k + 1, min(k + 11, len(bars))):
+        m5, m10 = _sma(closes, 5, j), _sma(closes, 10, j)
+        if m5 is None or m10 is None:
+            continue
+        upper = {"z10": m10, "zmid": (m5 + m10) / 2.0, "z5": m5,
+                 "z5u1": m5 * 1.01, "z5u2": m5 * 1.02}[cfg]
+        entry = round(upper, 4)
+        if bars[j]["l"] <= entry and bars[j]["c"] >= hi * 0.98:
+            lo = min(b["l"] for b in bars[max(k, j - 3):j + 1])
+            stop = _stop_from(entry, lo - 0.5 * atr, atr)
+            o = _outcome(bars, j, entry, stop)
+            o.update(entry=entry, stop=stop, i=j, d=bars[j]["d"], zone_cfg=cfg)
+            return o
+    return None
+
+
 def plan_C(bars, s):
     """经典突破位：buy-stop 上沿+0.05ATR，首次触及成交。"""
     t, hi, atr = s["t"], s["zone_hi"], s["atr"]
@@ -293,7 +329,9 @@ def main():
     if args.stocks:
         codes = codes[:args.stocks]
 
+    ZONE_CFGS = ("z10", "zmid", "z5", "z5u1", "z5u2")
     res = {k: [] for k in ("A", "A2", "B", "B2", "C", "D")}
+    res.update({"B2_" + z: [] for z in ZONE_CFGS})
     n_sig = 0
     for code in codes:
         bars = [dict(d=r[0], o=r[1], h=r[2], l=r[3], c=r[4], v=r[5])
@@ -308,8 +346,11 @@ def main():
             if not s:
                 continue
             n_sig += 1
-            for k, fn in (("A", plan_A), ("B", plan_B), ("C", plan_C),
-                          ("D", plan_D), ("A2", plan_A2), ("B2", plan_B2)):
+            plans = [("A", plan_A), ("B", plan_B), ("C", plan_C),
+                     ("D", plan_D), ("A2", plan_A2), ("B2", plan_B2)]
+            plans += [("B2_" + z, (lambda bb, ss, zz=z: _plan_b2_zone(bb, ss, zz)))
+                      for z in ZONE_CFGS]
+            for k, fn in plans:
                 o = fn(bars, s)
                 if o:
                     o["code"] = code
@@ -324,10 +365,13 @@ def main():
            "A2_active_low_cheat_tightstop": _stats(res["A2"]),
            "B_breakout_pullback": _stats(res["B"]),
            "B2_pullback_to_ma10": _stats(res["B2"]),
+           "B2_buyzone_sensitivity": {z: _stats(res["B2_" + z]) for z in ZONE_CFGS},
            "C_classic_breakout": _stats(res["C"]),
            "D_passive_limit": _stats(res["D"]),
            "trigger_rate": {k: round(len(res[k]) / n_sig * 100, 1) if n_sig else 0
-                            for k in ("A", "A2", "B", "B2", "C", "D")}}
+                            for k in ("A", "A2", "B", "B2", "C", "D")},
+           "buyzone_trigger_rate": {z: round(len(res["B2_" + z]) / n_sig * 100, 1)
+                                    if n_sig else 0 for z in ZONE_CFGS}}
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=2)

@@ -6,8 +6,11 @@
    老罗拍板「line_pullback 的 VCP 增强变体」，SKILL.md「禁止 AI 自拟第九种」仍有效。
 
 依据（AGENTS.md §1d-3）：
-  A股 n=2218：B2 回踩 MA10 PF 2.022 / unit_r 0.691，经典突破位 1.258 / 0.208；
-  2026 弱势年 B2 unit_r +0.172，同期经典突破位 −0.151 ⇒ 共识突破位被反向狙击。
+  A股 n=2218，★ 可执行口径（限价挂上沿、触及成交、成交价=上沿；原 MA10×1.015
+  触发却按 MA10 记账会高估成本优势，已废止）：买区中值 PF 1.350 / unit_r 0.266，
+  MA10 1.314/0.236、MA5 1.337/0.242，均优于经典突破位 1.258/0.208；
+  但买区上沿 MA5+2% 劣化至 1.111/0.080 ⇒ 上沿封顶 MA5+1%。
+  2026 弱势年各买区档转负（中值 −0.232），「弱市抗跌」是旧记账偏差造成的假象，已纠正。
   区内低切（图注 212）A股 PF<1 已证伪，本模块**不实现**该档。
 
 判据（与 research/bt_low_cheat.py 的 B2 同口径，严格无前视）：
@@ -16,7 +19,11 @@
   均线：MA5/10/20 极差 ≤8% 收盘价（粘合）
   量能：最近 10 根均量 ≤ 前 20 根均量 ×0.85
   RS  ：个股 20 日收益 > 宽基同期（idx_bars 缺失则跳过该判据，不误杀）
-  买点：突破窄区上沿后，回踩到 MA10 ±1.5% 企稳，收盘仍站前阻力上方
+  买点（★ 老罗 2026-12-19 修正：不钉死单点）：突破窄区上沿后回踩到
+        MA5–MA10 买区——下沿 = MA10，上沿 = MA5×1.01（「上方一些」封顶 +1%，
+        MA5+2% 单位风险期望劣化至 0.080，不能无限放宽）；
+        推荐挂单价 = (MA5+MA10)/2（全样本 unit_r 0.266 最优，可执行口径）。
+        触发必须 low ≤ 挂单价（限价单真触及才成交，不用 low≤MA10×1.015 的乐观假设）。
   止损：回踩段低点 −0.5×ATR，且强制 entry−stop ≥1.0×ATR
 
 用法：
@@ -44,6 +51,7 @@ PP_VOL_MULT = 1.5
 PP_MA_TOL = 0.04
 MIN_ATR_STOP = 1.0
 HORIZON = 20
+BUY_ZONE_UP = 0.01   # 买区上沿 = MA5×1.01；+2% 已劣化，故封顶 +1%
 
 
 def _sma(cl, n, i):
@@ -151,26 +159,33 @@ def detect(bars, idx_bars=None, t=None):
         out["note"] = "突破后无回踩窗口（未破窄区上沿）"
         return out
     for j in range(k + 1, min(k + 11, n)):
-        m10 = _sma(cl, 10, j)
-        if m10 is None:
+        m5, m10 = _sma(cl, 5, j), _sma(cl, 10, j)
+        if m5 is None or m10 is None:
             continue
-        entry = round(m10, 4)
-        if bars[j]["l"] <= entry * 1.015 and bars[j]["c"] >= zone_hi * 0.98:
+        # ★ 买区（不钉死）：下沿 MA10、上沿 MA5×1.01；推荐挂单价取中值
+        zone_bottom = round(m10, 4)
+        zone_top = round(m5 * (1 + BUY_ZONE_UP), 4)
+        entry = round((m5 + m10) / 2.0, 4)
+        # 可执行口径：限价单真触及挂单价才成交（不用 low≤MA10×1.015 的乐观假设）
+        if bars[j]["l"] <= entry and bars[j]["c"] >= zone_hi * 0.98:
             lo = min(b["l"] for b in bars[max(k, j - 3):j + 1])
             stop = round(lo - 0.5 * atr, 4)
             if entry - stop < MIN_ATR_STOP * atr:
                 stop = round(entry - MIN_ATR_STOP * atr, 4)
-            out.update(hit=True, note="VCP 收缩 + RS 上行 + pocket pivot → 突破后回踩 MA10",
+            out.update(hit=True,
+                       note="VCP 收缩 + RS 上行 + pocket pivot → 突破后回踩 MA5–MA10 买区",
                        entry=entry, stop=stop,
+                       buy_zone_lo=zone_bottom, buy_zone_hi=zone_top,
+                       ma5=round(m5, 3), ma10=round(m10, 3),
                        zone_lo=round(zone_lo, 3), zone_hi=round(zone_hi, 3),
-                       ma10=round(m10, 3), breakout_i=k, pullback_i=j,
+                       breakout_i=k, pullback_i=j,
                        pullback_d=bars[j]["d"], risk_pct=round((entry - stop) / entry * 100, 2),
                        vcp_segments=[round(x * 100, 2) for x in seg],
                        rs_excess_pct=round(rs_val * 100, 2) if rs_val is not None else None,
                        invalid_below=stop, horizon=HORIZON,
-                      evidence="A股 PF2.02/unit_r0.691；美股 n=25 同向（仅方向印证）")
+                       evidence="A股买区中值 PF1.350/unit_r0.266；上沿封顶 MA5+1%（+2% 劣化至 0.080）")
             return out
-    out["note"] = "突破后 10 根内未回踩 MA10"
+    out["note"] = "突破后 10 根内未回踩 MA5–MA10 买区"
     return out
 
 
@@ -218,8 +233,9 @@ def main():
         print("【VCP 低切增强档】", "命中" if out["hit"] else "未命中")
         print("说明：", out["note"])
         if out["hit"]:
-            print("买点 %.2f / 止损 %.2f / 风险 %.2f%% / 日期 %s" %
-                  (out["entry"], out["stop"], out["risk_pct"], out["pullback_d"]))
+            print("买区 %.2f–%.2f（挂单 %.2f）/ 止损 %.2f / 风险 %.2f%% / 日期 %s" %
+                  (out["buy_zone_lo"], out["buy_zone_hi"], out["entry"],
+                   out["stop"], out["risk_pct"], out["pullback_d"]))
 
 
 if __name__ == "__main__":

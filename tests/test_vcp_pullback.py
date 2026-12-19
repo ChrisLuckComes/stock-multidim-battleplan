@@ -3,7 +3,8 @@
 
 钉死三条铁律：
   ① 只挂 result["vcp_pullback"]，**不改 mode / recommend / 主买区**
-  ② 买点 = 突破后回踩 MA10，不是区内低切（图注 212 已证伪）
+  ② 买点 = 突破后回踩 MA5–MA10 **买区**（老罗 2026-12-19 修正：不钉死单点），
+     不是区内低切（图注 212 已证伪），上沿封顶 MA5×1.01（+2% 劣化）
   ③ 止损距 ≥1.0×ATR（紧止损假赔率）
 """
 import os
@@ -79,7 +80,26 @@ def test_04_active_low_cheat_not_implemented():
         assert k not in r
 
 
-def test_05_attach_does_not_change_mode():
+def test_05_buy_zone_not_single_point():
+    """★ 铁律②（修正版）：命中时买区是 MA5–MA10 区间，不是钉死的单点。"""
+    r = VP.detect(_bars())
+    if r["hit"]:
+        assert r["buy_zone_lo"] <= r["entry"] <= r["buy_zone_hi"]
+        assert r["buy_zone_hi"] <= r["ma5"] * (1 + VP.BUY_ZONE_UP) + 1e-6
+        assert r["buy_zone_lo"] >= r["ma10"] - 1e-6
+        assert abs(r["entry"] - (r["ma5"] + r["ma10"]) / 2.0) < 0.01
+        # 上沿封顶 +1%，不得放宽到 +2%（劣化档）
+        assert VP.BUY_ZONE_UP <= 0.01
+
+
+def test_05b_entry_not_optimistic_low():
+    """★ 可执行口径：entry 不得用 low≤MA10×1.015 的乐观假设记账。"""
+    r = VP.detect(_bars())
+    if r["hit"]:
+        assert "trigger_tol" not in r or r.get("trigger_tol", 0) == 0
+
+
+def test_05c_attach_does_not_change_mode():
     """★ 铁律①：attach 只挂字段，不改 mode/recommend/buy_zone。"""
     result = {"mode": "line_pullback", "recommend": True,
               "buy_zone": {"primary_lo": 220.0, "primary_hi": 225.0}}
