@@ -331,6 +331,20 @@
       "theme": "边缘云·CDN/网络安全",
       "pos": null,
       "flag": "2026-12-21 用户指令入池。用户新看中低位（12-18 收119.17 放量大阳 +6.0%）。观察，不构成持仓。偏好回踩/浅档，不追直线。"
+    },
+    {
+      "sym": "ADPT",
+      "name": "Adaptive Biotechnologies",
+      "theme": "AI-BIO·免疫组测序/MRD",
+      "pos": null,
+      "flag": "2026-12-21 老罗指令入池（AI-BIO筛选A档，12-18 收32.48 创52周新高；现金0.76亿偏薄）。观察，不构成持仓。"
+    },
+    {
+      "sym": "SOPH",
+      "name": "SOPHiA GENETICS",
+      "theme": "AI-BIO·基因组分析平台",
+      "pos": null,
+      "flag": "2026-12-21 老罗指令入池（AI-BIO筛选B档，12-18 收6.89；收入小仍亏）。观察，不构成持仓。"
     }
   ],
   "watch": [],
