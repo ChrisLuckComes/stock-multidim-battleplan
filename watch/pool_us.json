@@ -167,13 +167,6 @@
       "flag": "2026-09-26 用户指令加入（ARKG ETF 成分股，纳入扫描）。常规候选，未设买点/止损。"
     },
     {
-      "sym": "PSNL",
-      "name": "Personalis",
-      "theme": "ARKG·基因组学/MRD",
-      "pos": null,
-      "flag": "2026-09-26 用户指令加入（ARKG ETF 成分股，纳入扫描）。常规候选，未设买点/止损。"
-    },
-    {
       "sym": "GH",
       "name": "Guardant Health",
       "theme": "ARKG·液体活检/癌症早筛",
