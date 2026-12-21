@@ -50,7 +50,8 @@ python watch/watch_cn.py 688758 300759               # 只复盘指定代码
   → 因此 **仓位上限按「最坏跳空」反推，不按止损宽度**。脚本对每只票自动给两栏：常规 `−2×ATR`（预算 `risk_pct`=1.5%）与跨财报 `−12%` 跳空（预算 3%），**取更严的一栏**。
   → **连 1 股都超预算时输出「装不下」**：这只票在现有账户上做不了仓位管理（2026-09-18 实测：SNDK 1 股 = 账户 38%、2×ATR = 4.97% → 装不下；MU 1 股可行）。
 - **信号冲突自动告警**：`mode=wait`（不追）但突破埋伏单 `dist_atr < 0.25`（几乎贴现价）→ 提示「下一个交易日开盘就可能触发，两个结论互斥，须二选一」。这是「**大阳当日不追**」与「**突破买**」的正面冲突 —— ILMN 9/15 踏空正是出在这个分支。
-- 数据源 `fetch_market.fetch_us`（Nasdaq → Yahoo → stooq）；**Yahoo 源可能只有 ~127 根**，Nasdaq 275 根。上市短的新股/ADR 可单独放宽门槛（`min_bars`，SKHY=45）。
+- 数据源 `fetch_market.fetch_us`（Nasdaq → stooq → 新浪；**Yahoo 已于 2026-12-21 剔除**，本机直连 403/代理 502）；**stooq 源可能只有 ~127 根**，Nasdaq 275 根。上市短的新股/ADR 可单独放宽门槛（`min_bars`，SKHY=45）。
+- 盘前盘后价（2026-12-21）：`fetch_market.fetch_us_cnbc()`（CNBC `ExtendedMktQuote`，真实盘口成交 + CTA 量 + 秒级时间戳）与 `fetch_us_tencent()`（腾讯 qt 收盘快照 + 估值）。两者 bars 为空，**只作快照不入日线降级链**。
 - 账户 `account`=**4694.80**（2026-09-18 结算后）、`risk_pct`=1.5。存档 `reports/us_YYYY-MM-DD.md|json`。
 
 **股池跨设备同步（`sync_library.py`，2026-09-19 建）**：资料库（WorkBuddy 云端 space）是**跨设备真源**（换电脑/换会话都能看），本地 json 是**引擎真源**（离线可跑、无鉴权依赖）。这个脚本是两者之间唯一的桥：

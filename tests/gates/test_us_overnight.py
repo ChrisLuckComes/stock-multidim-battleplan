@@ -120,6 +120,108 @@ def test_fetch_quote_no_token_and_network_error(monkeypatch):
     assert "FAKE" not in q2["note"]
 
 
+# ───────────────────────── CNBC 真实盘口源（2026-12-21） ─────────────────────────
+CNBC_PANW = {"FormattedQuoteResult": {"FormattedQuote": [{
+    "symbol": "PANW", "last": "487.45", "previous_day_closing": "487.45",
+    "curmktstatus": "PRE_MKT",
+    "ExtendedMktQuote": {
+        "type": "PRE_MKT", "source": "Last NASDAQ LS, VOL From CTA",
+        "last": "500.50", "last_timedate": "9:55 PM EST",
+        "last_time": "2026-12-20T21:55:39.127-0500", "change_pct": "+2.68%",
+        "volume": "37,910", "changetype": "UP"}}]}}
+CNBC_LSCC_UNCH = {"FormattedQuoteResult": {"FormattedQuote": [{
+    "symbol": "LSCC", "last": "185.09", "previous_day_closing": "185.09",
+    "ExtendedMktQuote": {
+        "type": "PRE_MKT", "source": "Last NYSE Arca, VOL From CTA",
+        "last": "185.09", "last_timedate": "9:17 PM EST",
+        "last_time": "2026-12-20T21:17:38.344-0500", "change_pct": "UNCH",
+        "volume": "7,389", "changetype": "UNCH"}}]}}
+
+CNBC_NOW = dt.datetime.fromisoformat(
+    "2026-12-20T21:55:45.000-05:00").astimezone(UTC)   # 盘口后 6 秒
+
+
+def test_parse_cnbc_quote_real():
+    q = N.parse_cnbc_quote(CNBC_PANW, "PANW")
+    assert q["price"] == 500.50 and q["prev_close"] == 487.45
+    assert q["volume"] == 37910.0 and q["changetype"] == "UP"
+    assert q["source_label"] == "Last NASDAQ LS, VOL From CTA"
+    assert q["timestamp"] == "2026-12-20T21:55:39.127-0500"
+
+
+def test_parse_cnbc_quote_unusable():
+    assert N.parse_cnbc_quote({}) is None
+    assert N.parse_cnbc_quote({"FormattedQuoteResult": {"FormattedQuote": []}}) is None
+    no_ext = {"FormattedQuoteResult": {"FormattedQuote": [{"symbol": "X", "last": "1"}]}}
+    assert N.parse_cnbc_quote(no_ext) is None                    # 无 ExtendedMktQuote ⇒ 不认常规盘价
+    assert N.parse_cnbc_quote(CNBC_PANW)["price"] == 500.50      # UNCH 由 fetch 层拦，parse 仍解析
+
+
+def test_fetch_cnbc_quote_fresh():
+    q = N.fetch_cnbc_quote("PANW", opener=_opener(CNBC_PANW, []), now_utc=CNBC_NOW)
+    assert q["ok"] is True and q["price"] == 500.50 and 5 <= q["stale_sec"] <= 7
+    assert q["source"] == "cnbc" and "真实盘口" in q["note"]
+    assert q["volume"] == 37910.0
+
+
+def test_fetch_cnbc_quote_unch_rejected():
+    """UNCH（价=昨收、无夜盘成交）不当新鲜可成交价。"""
+    # 用 LSCC 自己时间戳 +6s，避免先被陈旧闸拦（否则测不到 UNCH 分支）
+    lscc_now = dt.datetime.fromisoformat("2026-12-20T21:17:44.000-05:00").astimezone(UTC)
+    q = N.fetch_cnbc_quote("LSCC", opener=_opener(CNBC_LSCC_UNCH, []), now_utc=lscc_now)
+    assert q["ok"] is False and "UNCH" in q["note"]
+
+
+def test_fetch_cnbc_quote_stale_uses_own_threshold():
+    older = CNBC_NOW + dt.timedelta(seconds=1200)              # 20 分钟：过 Tiingo 300s、未过 CNBC 1800s
+    q = N.fetch_cnbc_quote("PANW", opener=_opener(CNBC_PANW, []), now_utc=older)
+    assert q["ok"] is True and 1200 <= q["stale_sec"] <= 1210    # CNBC 用 1800s 阈值放行
+    very_old = CNBC_NOW + dt.timedelta(seconds=1900)
+    q2 = N.fetch_cnbc_quote("PANW", opener=_opener(CNBC_PANW, []), now_utc=very_old)
+    assert q2["ok"] is False and "滞留" in q2["note"]
+
+
+def test_fetch_live_quote_cnbc_first_then_tiingo(monkeypatch):
+    """CNBC 可用 ⇒ 直接用；CNBC 失败 ⇒ 降级 Tiingo 且 note 说明。"""
+    monkeypatch.setattr(N, "fetch_cnbc_quote",
+                        lambda s, **k: {"ok": True, "price": 500.5, "source": "cnbc",
+                                        "stale_sec": 5.0, "note": "ok"})
+    q = N.fetch_live_quote("PANW", now_utc=CNBC_NOW)
+    assert q["source"] == "cnbc" and q["price"] == 500.5
+
+    def bad_cnbc(s, **k):
+        return {"ok": False, "note": "CNBC 滞留"}
+    monkeypatch.setattr(N, "fetch_cnbc_quote", bad_cnbc)
+    monkeypatch.setattr(N, "fetch_quote",
+                        lambda s, **k: {"ok": True, "price": 501.0, "source": "tiingo_24x5",
+                                        "stale_sec": 3.0, "note": "合成价"})
+    q2 = N.fetch_live_quote("PANW", now_utc=CNBC_NOW)
+    assert q2["source"] == "tiingo_24x5" and "CNBC" in q2["note"]
+
+
+def test_resolve_night_quote_preserves_cnbc_source():
+    """统一入口保留 CNBC source，供 render / spot_source 正确标注。"""
+    def fetcher(symbol, now_utc=None):
+        return {"ok": True, "price": 500.5, "source": "cnbc", "stale_sec": 5.0,
+                "note": "CNBC 真实盘口"}
+    q = N.resolve_night_quote("PANW", 100.0, now_utc=UDT(2026, 11, 16, 1, 8),
+                              fetcher=fetcher)
+    assert q["fresh"] is True and q["source"] == "cnbc" and q["price"] == 500.5
+
+
+def test_apply_night_quote_accepts_cnbc(monkeypatch):
+    monkeypatch.setattr(N, "is_overnight", lambda now_utc=None: True)
+    day = _mkday()
+
+    def resolver(symbol, fallback, now_utc=None):
+        return {"session": "overnight", "price": 500.5, "source": "cnbc",
+                "fresh": True, "stale_sec": 5.0, "note": "ok"}
+    N.apply_night_quote(day, "PANW", resolver=resolver,
+                        now_utc=UDT(2026, 11, 16, 1, 8))
+    assert len(day["minutes"]) == 31 and day["minutes"][-1]["c"] == 500.5
+    assert day["night_quote"]["source"] == "cnbc"
+
+
 # ───────────────────────── 统一入口 / 打标 ─────────────────────────
 def test_non_overnight_never_touches_network():
     calls = []

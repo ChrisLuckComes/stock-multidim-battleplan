@@ -6,8 +6,12 @@
 当 skill 运行在**非 WorkBuddy 环境**（如 Cursor / 通用 AI Agent）时，
 wb-finance-skill 不可用，Agent 应改用本脚本取数。
 
-支持 A 股（东方财富）与美股（Yahoo v8 chart），输出统一 JSON 到 stdout，
+支持 A 股（东方财富）与美股（Nasdaq 官方 API 主源 → stooq → 新浪日线；
+CNBC / 腾讯 qt 作盘前盘后与实时快照补充源），输出统一 JSON 到 stdout，
 供 rule123.py / Agent 直接消费。
+
+⚑ 2026-12-21：Yahoo v8 chart 本机直连 403、代理隧道 502，已从美股降级链**剔除**；
+  盘前盘后价改走 CNBC ExtendedMktQuote（真实盘口成交 + CTA 量 + 秒级时间戳）。
 
 用法:
   python fetch_market.py 601233          # A股上海
@@ -21,7 +25,7 @@ wb-finance-skill 不可用，Agent 应改用本脚本取数。
   volume, turnover, change_pct, pe_ttm, pb, market_cap, float_cap,
   bars[{d,o,h,l,c,v}], source
 """
-import sys, json, re, urllib.request, datetime, time, os
+import sys, json, re, urllib.request, urllib.parse, datetime, time, os
 import concurrent.futures as cf
 
 HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -209,7 +213,8 @@ def fetch_stooq_bars(sym):
 
 
 # ---------------------------------------------------------------------------
-# 美股三源：Nasdaq 官方 API（主）→ Yahoo v8 → stooq CSV
+# 美股日线三源：Nasdaq 官方 API（主）→ stooq CSV → 新浪（Yahoo 已于 2026-12-21 剔除）
+# 盘前盘后快照源：CNBC ExtendedMktQuote / 腾讯 qt（见下方「盘前盘后实时快照源」段）
 # ---------------------------------------------------------------------------
 NASDAQ_HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -511,6 +516,165 @@ def fetch_us_stooq(symbol):
     }
 
 
+# ───────────────────────── 盘前盘后实时快照源（2026-12-21） ─────────────────────────
+# 背景：Yahoo v8 本机 403、代理 502，夜盘/盘前价缺可靠来源。实测两个**免 key 本机连通**的源：
+#   · CNBC restQuote：ExtendedMktQuote 给真实盘口成交（Last NASDAQ LS / NYSE Arca + CTA 量
+#     + 秒级 ISO 时间戳），**可成交参考**，补 Tiingo「合成参考价非可成交盘口」的缺口。
+#   · 腾讯 qt.gtimg.cn：日线快照（现价/昨收/开高低/PE/市值/52 周高低）+ 精确时间戳。
+#     只做快照与估值字段，日线接口（ifzq）实测只返首尾 2 根，**不当 bars 源**。
+# 两者都返回与 fetch_us 同构的 quote（bars 为空），由调用方决定怎么并入。
+CNBC_QUOTE_URL = ("https://quote.cnbc.com/quote-html-webservice/restQuote/"
+                  "symbolType/symbol?symbols={sym}&requestMethod=itv&noform=1"
+                  "&partnerId=2&fund=1&exthrs=1&output=json")
+TENCENT_QT_URL = "https://qt.gtimg.cn/q=us{sym}"
+
+
+def _cnbc_num(s):
+    """'$377.67' / '1,014,540' / '+2.68%' / 'UNCH' → float；占位符 → None。"""
+    if s is None:
+        return None
+    t = str(s).strip().replace("$", "").replace(",", "").replace("%", "").replace("+", "")
+    if t in ("", "--", "-", "UNCH", "NA", "N/A", "null", "None"):
+        return None
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def parse_cnbc_quote(payload, symbol=None):
+    """从 CNBC restQuote 返回体取盘前/盘后真实盘口快照。
+
+    payload 形如 {"FormattedQuoteResult": {"FormattedQuote": [{
+        "symbol": "PANW", "last": "487.45", "previous_day_closing": "487.45",
+        "curmktstatus": "PRE_MKT",
+        "ExtendedMktQuote": {"type": "PRE_MKT", "source": "Last NASDAQ LS, VOL From CTA",
+            "last": "500.50", "last_timedate": "9:55 PM EST",
+            "last_time": "2026-12-20T21:55:39.127-0500", "change_pct": "+2.68%",
+            "volume": "37,910", "mktcapView": "410.911B"}}]}}
+    ⚠ 扩展时段价取 ExtendedMktQuote.last（真实盘口），常规价取 last；
+      昨收取 previous_day_closing（不是 ExtendedMkt 的 UNCH）。
+    """
+    d = payload or {}
+    rows = (((d.get("FormattedQuoteResult") or {}).get("FormattedQuote") or []))
+    if not rows or not isinstance(rows[0], dict):
+        return None
+    q = rows[0]
+    ext = q.get("ExtendedMktQuote") or {}
+    ext_last = _cnbc_num(ext.get("last"))
+    reg_last = _cnbc_num(q.get("last"))
+    px = ext_last if ext_last is not None else reg_last
+    if px is None or px <= 0:
+        return None
+    prev = _cnbc_num(q.get("previous_day_closing"))
+    if prev is None or prev <= 0:
+        prev = reg_last
+    chg = _cnbc_num(ext.get("change_pct"))
+    if chg is None:
+        chg = _cnbc_num(q.get("change_pct"))
+    if chg is None and prev:
+        chg = round((px - prev) / prev * 100, 2)
+    return {
+        "ticker": (q.get("symbol") or symbol or "").upper(),
+        "market": "US",
+        "name": (q.get("name") or q.get("symbol") or symbol or ""),
+        "session": str(ext.get("type") or q.get("curmktstatus") or ""),
+        "as_of": ext.get("last_time") or ext.get("last_timedate") or q.get("last_time"),
+        "spot": px,
+        "prev_close": prev,
+        "extended": {
+            "session": str(ext.get("type") or ""),
+            "source": ext.get("source"),
+            "last": ext_last,
+            "volume": _cnbc_num(ext.get("volume")),
+            "change_pct": _cnbc_num(ext.get("change_pct")),
+            "last_time": ext.get("last_time"),
+            "last_timedate": ext.get("last_timedate"),
+        } if ext else None,
+        "change_pct": chg,
+        "pe_ttm": _cnbc_num(q.get("pe")),
+        "pb": None, "market_cap": None, "float_cap": None,
+        "open": None, "high": None, "low": None, "volume": None, "turnover": None,
+        "bars": [],
+        "source": "cnbc",
+    }
+
+
+def fetch_us_cnbc(symbol, timeout=15, opener=None, fetcher=None):
+    """CNBC 盘前/盘后真实盘口快照。失败抛异常由上层降级链接。"""
+    u = CNBC_QUOTE_URL.format(sym=urllib.parse.quote(str(symbol).upper()))
+    op = opener or urllib.request.urlopen
+    raw = (op(urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0",
+                                                 "Referer": "https://www.cnbc.com/"}),
+              timeout=timeout).read())
+    q = parse_cnbc_quote(json.loads(raw.decode("utf-8", "ignore")), symbol)
+    if not q:
+        raise RuntimeError(f"CNBC 未返回 {symbol} 盘口快照")
+    return q
+
+
+def parse_tencent_quote(text, symbol=None):
+    """腾讯 qt.gtimg.cn 美股快照 → 与 fetch_us 同构 quote。
+
+    字段下标按实测 73 段返回体（2026-12-21 LSCC/PANW）：
+      [1]中文名 [3]现价 [4]昨收 [5]今开 [6]量 [30]时间戳 [31]涨跌 [32]涨跌%
+      [33]52周高 [34]52周低 [37]成交额 [39]PE(TTM) [45]总市值(亿) [46]英文名
+    ⚠ 这是**收盘快照**（时间戳停在最近收盘），不当实时价、不当 bars 源。
+    """
+    if not text or "=" not in text:
+        return None
+    val = text.split("=", 1)[1].strip().strip('";')
+    p = val.split("~")
+    if len(p) < 40:
+        return None
+
+    def fnum(i):
+        try:
+            return float(p[i])
+        except (ValueError, IndexError):
+            return None
+
+    px = fnum(3)
+    if px is None or px <= 0:
+        return None
+    prev = fnum(4)
+    chg = fnum(32)
+    if chg is None and prev:
+        chg = round((px - prev) / prev * 100, 2)
+    return {
+        "ticker": (symbol or p[2].split(".")[0] or "").upper(),
+        "market": "US",
+        "name": p[46] if len(p) > 46 and p[46] else (p[1] if p[1] else symbol),
+        "session": "Closed",
+        "as_of": p[30] if len(p) > 30 else None,
+        "spot": px,
+        "prev_close": prev,
+        "open": fnum(5), "high": None, "low": None, "volume": fnum(6),
+        "turnover": fnum(37),
+        "change_pct": chg,
+        "pe_ttm": fnum(39), "pb": None,
+        "market_cap": (fnum(45) * 1e8) if fnum(45) else None,  # 单位：亿（美元）
+        "float_cap": None,
+        "fifty_two_week_high": fnum(33), "fifty_two_week_low": fnum(34),
+        "bars": [],
+        "source": "tencent",
+    }
+
+
+def fetch_us_tencent(symbol, timeout=15, opener=None):
+    """腾讯 qt 美股收盘快照。失败抛异常由上层降级链接。"""
+    u = TENCENT_QT_URL.format(sym=urllib.parse.quote(str(symbol).upper()))
+    op = opener or urllib.request.urlopen
+    raw = op(urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0",
+                                                "Referer": "https://gu.qq.com/"}),
+             timeout=timeout).read()
+    text = raw.decode("gbk", "ignore")
+    q = parse_tencent_quote(text, symbol)
+    if not q:
+        raise RuntimeError(f"腾讯 qt 未返回 {symbol} 快照")
+    return q
+
+
 def _fetch_text_fallback(url, timeout=20, retries=2):
     """文本拉取（东财域名自动 http 优先，与 fetch_json_fallback 同模式）。
 
@@ -590,7 +754,7 @@ def fetch_us_sina(symbol):
 
 
 # ─────────────── 美股拆股前复权（2026-12-04 老罗要求） ───────────────
-# 为什么必须做：四个源（nasdaq/yahoo/stooq/sina）返回的都是**未复权原始价**，
+# 为什么必须做：日线源（nasdaq/stooq/sina）返回的都是**未复权原始价**，
 # 一旦标的拆股，跨拆股日的均线全部错得离谱。实测 SOXX（2024-03-07、2026-11-05 各 3:1）：
 #   MA50 显示 381.50（真值 162.66，错 2.3 倍）、20 日涨跌显示 −69.64%（真值 −8.93%）、
 #   距 250 日高显示 −78.48%（真值 −35.44%）⇒ 「涨回趋势」这种判断会被数据直接骗反。
@@ -675,14 +839,18 @@ def _apply_us_split_adjust(q):
 
 
 def fetch_us(symbol):
-    """美股取数：Nasdaq → Yahoo → stooq → 新浪，逐源降级并汇总失败原因。
+    """美股日线取数：Nasdaq → stooq → 新浪，逐源降级并汇总失败原因。
+
+    ⚑ 2026-12-21 剔除 Yahoo v8：本机直连 403、代理隧道 502（实测），留在链里
+      只会每次白等超时。盘前盘后价改由 CNBC / 腾讯 qt 两个**快照源**补，
+      它们不进本降级链（bars 为空，不能做拆股复权与结构判定）：
+      需要盘口价时直接调 `fetch_us_cnbc()` / `fetch_us_tencent()`。
 
     每个源返回的日线都是**未复权**原始价，出源前统一做拆股前复权
     （见 `_apply_us_split_adjust`），否则跨拆股日的均线/R 全部失真。
     """
     errs = []
     for name, fn in (("nasdaq", fetch_us_nasdaq),
-                     ("yahoo", fetch_us_yahoo),
                      ("stooq", fetch_us_stooq),
                      ("sina", fetch_us_sina)):
         try:

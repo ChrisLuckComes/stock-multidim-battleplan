@@ -141,6 +141,59 @@ def test_us_trading_session_status_alias():
     eq(us_session_is_live("Closed"), False, "Closed 不是 live")
 
 
+# ───────────────────── 盘前盘后快照源 + 雅虎剔除（2026-12-21） ─────────────────────
+CNBC_PANW = {"FormattedQuoteResult": {"FormattedQuote": [{
+    "symbol": "PANW", "last": "487.45", "previous_day_closing": "487.45",
+    "ExtendedMktQuote": {"type": "PRE_MKT", "source": "Last NASDAQ LS, VOL From CTA",
+        "last": "500.50", "last_timedate": "9:55 PM EST",
+        "last_time": "2026-12-20T21:55:39.127-0500", "change_pct": "+2.68%",
+        "volume": "37,910"}}]}}
+
+
+def test_cnbc_snapshot_parse():
+    q = FM.parse_cnbc_quote(CNBC_PANW)
+    eq(q["ticker"], "PANW", "CNBC ticker")
+    eq(q["spot"], 500.50, "CNBC 扩展盘口价（不是常规 last）")
+    eq(q["prev_close"], 487.45, "CNBC 昨收取顶层")
+    eq(q["change_pct"], 2.68, "CNBC 涨跌%")
+    eq(q["extended"]["volume"], 37910.0, "CNBC CTA 量")
+    eq(q["bars"], [], "快照源不带 bars（不能做拆股复权）")
+
+
+def test_cnbc_snapshot_unusable():
+    eq(FM.parse_cnbc_quote({}), None, "空返回体 → None")
+    eq(FM.parse_cnbc_quote({"FormattedQuoteResult": {"FormattedQuote": []}}), None,
+       "空 quote → None")
+    eq(FM._cnbc_num("UNCH"), None, "UNCH → None")
+    eq(FM._cnbc_num("37,910"), 37910.0, "千分位量解析")
+
+
+def test_tencent_snapshot_parse():
+    # 真实字段形状（73 段），只填关键下标
+    p = ["200", "莱迪思半导体", "LSCC.OQ", "185.09", "181.36", "180.29", "7854120"]
+    p += [""] * (30 - len(p))
+    p += ["2026-12-18 16:00:02", "3.73", "2.06", "190.11", "178.88", "USD",
+          "7854120", "1456081515", "5.52", "597.06"]
+    p += [""] * (45 - len(p))
+    p += ["263.24553", "", "6.19", "138.40287", "263.24553", "Lattice Semiconductor"]
+    q = FM.parse_tencent_quote("v_usLSCC=\"" + "~".join(p) + "\";", "LSCC")
+    eq(q["spot"], 185.09, "腾讯现价")
+    eq(q["prev_close"], 181.36, "腾讯昨收")
+    eq(q["pe_ttm"], 597.06, "腾讯 PE(TTM)")
+    eq(q["fifty_two_week_high"], 190.11, "腾讯 52 周高")
+    eq(q["source"], "tencent", "腾讯源标记")
+    eq(q["bars"], [], "快照源不带 bars")
+
+
+def test_yahoo_removed_from_fallback_chain():
+    """雅虎本机 403 ⇒ 已从 fetch_us 降级链剔除（函数保留兼容他处引用）。"""
+    import inspect
+    chain_src = inspect.getsource(FM.fetch_us)
+    eq("fetch_us_yahoo" in chain_src, False, "fetch_us 链不再调 yahoo")
+    eq("fetch_us_nasdaq" in chain_src and "fetch_us_sina" in chain_src, True,
+       "nasdaq / sina 仍在链")
+
+
 def main():
     try:
         test_intraday_uses_today_range()
@@ -148,6 +201,10 @@ def main():
         test_closed_session_keeps_last_bar()
         test_day_range_parser()
         test_us_trading_session_status_alias()
+        test_cnbc_snapshot_parse()
+        test_cnbc_snapshot_unusable()
+        test_tencent_snapshot_parse()
+        test_yahoo_removed_from_fallback_chain()
     finally:
         FM._nasdaq_json, FM.nasdaq_bars = _ORIG_JSON, _ORIG_BARS
     print("\n" + "=" * 60)

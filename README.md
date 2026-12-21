@@ -4,7 +4,7 @@
 
 把"研究"和"下单计划"合成一套可复用的流程：对任意 A 股 / 美股个股，先跑卖方级六维研究，再套用一套实战交易纪律框架，最终输出一份**带具体入场价、止损位、目标价、减仓节奏与量价分析**的作战计划，而不是"逢低布局、注意风险"式的模糊建议。收盘后报告包含当日分钟走势复盘与近 20 日量价判断，分别识别派发、趋势延续或中性状态。
 
-**跨平台**：原生支持 WorkBuddy、Cursor，以及任何能加载 SKILL.md 的通用 AI Agent。无外部付费数据源、零密钥依赖——A 股走东方财富、美股走 Yahoo，本仓库自带全部取数与判定脚本。不使用期权 Gamma / GEX。
+**跨平台**：原生支持 WorkBuddy、Cursor，以及任何能加载 SKILL.md 的通用 AI Agent。无外部付费数据源、零密钥依赖——A 股走东方财富，美股日线走 Nasdaq 官方 API（→ stooq → 新浪降级），盘前盘后价走 CNBC 真实盘口（→ 腾讯 qt 快照兜底）；Yahoo 因本机 403 已剔除（2026-12-21）。本仓库自带全部取数与判定脚本。不使用期权 Gamma / GEX。
 
 ## 单仓库运行
 
@@ -109,7 +109,7 @@ stock-multidim-battleplan/
 ```
 
 - **SKILL.md**：精简入口与任务路由，保持在 500 行以内；详细策略按需读取 `references/`，避免每次调用加载全部案例与规则。
-- **fetch_market.py**：通用取数兜底（零密钥公开源：A 股东方财富 / 美股 Nasdaq→Yahoo→stooq）。**默认主源就是这些免费公开接口**；通达信连接器（`tdx_*`）与 wb-finance-skill 仅作备选（TDX 需授权且有额度限制，老罗 2026-10-15 定）。免费源失败时 WorkBuddy 才回退 TDX；两者都不可用（如 Cursor / 通用 Agent）时 `fetch_market.py` 直接接管。
+- **fetch_market.py**：通用取数兜底（零密钥公开源：A 股东方财富 / 美股日线 Nasdaq→stooq→新浪；盘前盘后快照 CNBC + 腾讯 qt）。**默认主源就是这些免费公开接口**；Yahoo v8 本机 403 已剔除（2026-12-21）。通达信连接器（`tdx_*`）与 wb-finance-skill 仅作备选（TDX 需授权且有额度限制，老罗 2026-10-15 定）。免费源失败时 WorkBuddy 才回退 TDX；两者都不可用（如 Cursor / 通用 Agent）时 `fetch_market.py` 直接接管。
 - **rule123.py**：输出 `mode`（platform_break / w_bottom_break / flag_tl_break / line_pullback / downtrend_tl_break / impulse_pause / wait）和 `priority`（1=优先T1，2=次优先T2），以及 `stop_plan` / `targets`。
 
 ---

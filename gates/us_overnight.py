@@ -15,15 +15,16 @@ Nasdaq /chart 只给 04:00–19:59 ET 的 960 根分钟线；东财 trends2 / CN
 Starter 限额（官方 pricing 页）：500 标的/月、50 请求/小时、1000 请求/天、1 GB/月，
 Internal Use Only。⇒ **只在夜盘时段调用**，其余时段一次请求都不发。
 
-⚑ 三条口径（不要改）
+⚑ 四条口径（不要改）
 1. **不违反 AGENTS.md §1c 第 4 条「24h 交易买点一律按可执行」**：这里不排除夜盘，
    只禁用「拿不到实时价时照旧出可执行买单」。有新鲜报价 ⇒ 夜盘照样可判「能买」。
-2. **Tiingo 24x5 是交易所/ATS/OTC 合成的派生参考价，不是可成交盘口**。限价单须按
-   券商 BOATS 盘口校准；与 +$9/月 的 BOATS 原生逐笔是两回事。
+2. **双源，CNBC 优先（2026-12-21）**：夜盘先取 CNBC `ExtendedMktQuote` —— 它由
+   NASDAQ Last Sale / NYSE Arca 出 last、CTA 出量、带秒级 ISO 时间戳，是**真实盘口成交价**，
+   可直接用于限价单校准；取不到/陈旧才降级 Tiingo 24x5 合成参考价（须按券商盘口校准）。
+   「Tiingo 合成价非可成交盘口」是它的定性，**不是 CNBC 报价的定性**，别混为一谈。
 3. **夜盘 bar 绝不并入当日日线**（MA/ATR/RS 会被污染），也绝不写回 bars 缓存。
    这里只是把参考价作为**分时序列的最后一根**供判价用，v/amt 恒为 0（诚实标注无成交量）。
-
-⚑ 取数失败 / 未配 token / 时间戳过旧 ⇒ `fresh=False` ⇒ 调用方 fail-closed 不出买单。
+4. **取数失败 / 未配 token / 时间戳过旧 ⇒ `fresh=False` ⇒ 调用方 fail-closed 不出买单**。
    脚本本身不抛异常、不崩，仍输出计划与盯价（可用性优先）。
 
 注册与配置
@@ -52,6 +53,11 @@ TIINGO_SIGNUP = "https://api.tiingo.com"
 TIINGO_TOKEN_PAGE = "https://api.tiingo.com/account/api/token"
 TIINGO_MAX_STALE_SEC = 300          # 5 分钟；可用 TIINGO_MAX_STALE_SEC 环境变量覆盖
 STALE_ENV = "TIINGO_MAX_STALE_SEC"
+# CNBC 是**真实盘口成交价**，冷门票夜盘成交稀疏（实测 PANW 滞留 474s、RMBS 1772s、
+# LSCC/RMBS 的 UNCH 更长），30 分钟内最后一次真实成交仍优于昨收静态快照。
+# ⚠ 但 changetype=UNCH（价=昨收、无成交）单独拦，不靠时间阈值放它过。
+CNBC_MAX_STALE_SEC = 1800           # 30 分钟；可用 CNBC_MAX_STALE_SEC 环境变量覆盖
+CNBC_STALE_ENV = "CNBC_MAX_STALE_SEC"
 
 UA = {"User-Agent": "Mozilla/5.0", "Accept": "application/json",
       "Content-Type": "application/json"}
@@ -145,11 +151,17 @@ def read_token():
     return ""
 
 
-def max_stale_sec():
+def max_stale_sec(env=None, default=None):
+    """陈旧阈值：Tiingo 300s / CNBC 1800s（各自环境变量可覆盖）。
+
+    不传参 ⇒ 兼容旧调用（Tiingo 阈值）；CNBC 用 max_stale_sec(CNBC_STALE_ENV, CNBC_MAX_STALE_SEC)。
+    """
+    env = env or STALE_ENV
+    default = default or TIINGO_MAX_STALE_SEC
     try:
-        return max(60, int(os.environ.get(STALE_ENV) or TIINGO_MAX_STALE_SEC))
+        return max(60, int(os.environ.get(env) or default))
     except (TypeError, ValueError):
-        return TIINGO_MAX_STALE_SEC
+        return default
 
 
 # ───────────────────────── 报价解析 ─────────────────────────
@@ -264,11 +276,122 @@ def fetch_quote(symbol, token=None, timeout=10, opener=None, now_utc=None):
                 note="Tiingo 24x5 合成实时参考价（非可成交盘口）")
 
 
+CNBC_QUOTE_ENDPOINT = (
+    "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol"
+    "?symbols={sym}&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=1&output=json"
+)
+CNBC_UA = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.cnbc.com/"}
+
+
+def parse_cnbc_quote(payload, symbol=None):
+    """从 CNBC restQuote 返回体取夜盘盘前/盘后真实盘口价。
+
+    实测返回体（2026-12-20 周日夜盘 PANW）：
+      FormattedQuote[0].ExtendedMktQuote = {
+        "type": "PRE_MKT", "source": "Last NASDAQ LS, VOL From CTA",
+        "last": "500.50", "last_timedate": "9:55 PM EST",
+        "last_time": "2026-12-20T21:55:39.127-0500", "change_pct": "+2.68%",
+        "volume": "37,910", "changetype": "UP"}
+    ⚠ 盘口价取 ExtendedMktQuote.last（真实成交），昨收取顶层 previous_day_closing。
+      UNCH（无夜盘成交）时 last 等于昨收，此时不当成新鲜可成交价（见 fetch_cnbc_quote）。
+    """
+    d = payload or {}
+    rows = (((d.get("FormattedQuoteResult") or {}).get("FormattedQuote") or []))
+    if not rows or not isinstance(rows[0], dict):
+        return None
+    q = rows[0]
+    ext = q.get("ExtendedMktQuote") or {}
+    if not ext:
+        return None
+
+    def num(x):
+        if x is None:
+            return None
+        t = str(x).strip().replace("$", "").replace(",", "").replace("%", "").replace("+", "")
+        if t in ("", "--", "-", "UNCH", "NA", "N/A", "null", "None"):
+            return None
+        try:
+            return float(t)
+        except ValueError:
+            return None
+
+    px = num(ext.get("last"))
+    if px is None or px <= 0:
+        return None
+    return {"price": px,
+            "timestamp": ext.get("last_time") or ext.get("last_timedate"),
+            "source_label": ext.get("source"),
+            "session": ext.get("type"),
+            "changetype": ext.get("changetype"),
+            "change_pct": num(ext.get("change_pct")),
+            "volume": num(ext.get("volume")),
+            "prev_close": num(q.get("previous_day_closing")),
+            "ticker": (q.get("symbol") or symbol or ""),
+            "last_timedate": ext.get("last_timedate")}
+
+
+def fetch_cnbc_quote(symbol, timeout=10, opener=None, now_utc=None):
+    """拉一次 CNBC 夜盘盘口快照。失败返回 ok=False + 原因，**不抛异常**（与 fetch_quote 同构）。"""
+    now_utc = now_utc or dt.datetime.now(dt.timezone.utc)
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.replace(tzinfo=dt.timezone.utc)
+    u = CNBC_QUOTE_ENDPOINT.format(sym=urllib.parse.quote(str(symbol).upper()))
+    try:
+        op = opener or urllib.request.urlopen
+        raw = op(urllib.request.Request(u, headers=CNBC_UA), timeout=timeout).read()
+        q = parse_cnbc_quote(json.loads(raw.decode("utf-8", "ignore")), symbol)
+    except Exception as e:
+        return {"ok": False, "price": None, "stale_sec": None, "source": "cnbc",
+                "note": "CNBC 取数失败（%s）" % type(e).__name__}
+    if not q:
+        return {"ok": False, "price": None, "stale_sec": None, "source": "cnbc",
+                "note": "CNBC 返回体无可用盘口价"}
+    ts = _parse_ts(q["timestamp"], now_utc)
+    book = {"source_label": q.get("source_label"), "session": q.get("session"),
+            "changetype": q.get("changetype"), "change_pct": q.get("change_pct"),
+            "volume": q.get("volume"), "prev_close": q.get("prev_close"),
+            "raw_ts": q.get("timestamp"), "last_timedate": q.get("last_timedate"),
+            "bid": None, "ask": None, "spread": None, "open": None,
+            "high": None, "low": None, "prev_date": None}
+    if ts is None:
+        return dict(book, ok=False, price=q["price"], stale_sec=None,
+                    source="cnbc", note="CNBC 时间戳无法解析，按陈旧处理")
+    stale = max(0.0, (now_utc - ts).total_seconds())
+    lim = max_stale_sec(CNBC_STALE_ENV, CNBC_MAX_STALE_SEC)
+    if stale > lim:
+        return dict(book, ok=False, price=q["price"], stale_sec=round(stale, 1),
+                    source="cnbc", note="CNBC 盘口已滞留 %.0f 秒（阈值 %d 秒），按陈旧处理"
+                    % (stale, lim))
+    # UNCH = 夜盘无真实成交，last 只是昨收的复制品 ⇒ 不当「新鲜可成交价」用。
+    if str(q.get("changetype") or "").upper() == "UNCH":
+        return dict(book, ok=False, price=q["price"], stale_sec=round(stale, 1),
+                    source="cnbc", note="CNBC 夜盘 UNCH（无成交，价=昨收），不当可成交价")
+    return dict(book, ok=True, price=q["price"], stale_sec=round(stale, 1),
+                source="cnbc", note="CNBC 真实盘口成交价（%s）" % (q.get("source_label") or "盘口"))
+
+
+def fetch_live_quote(symbol, opener=None, now_utc=None, token=None):
+    """夜盘双源取价：CNBC 真实盘口优先 → Tiingo 合成参考价降级。
+
+    两源都失败 ⇒ 返回最后一源的失败结果（带 note），由 resolve_night_quote 打 fresh=False。
+    """
+    q = fetch_cnbc_quote(symbol, opener=opener, now_utc=now_utc)
+    if q.get("ok"):
+        return q
+    t = fetch_quote(symbol, token=token, opener=opener, now_utc=now_utc)
+    if t.get("ok"):
+        return dict(t, note=(t.get("note") or "") +
+                    "；CNBC 盘口不可用（%s）" % (q.get("note") or "取数失败"))
+    # 都失败：拼两条原因，便于定位是 token 没配还是盘口没量
+    return dict(t, note="CNBC：%s | Tiingo：%s" % (q.get("note") or "无报价",
+                                                   t.get("note") or "无报价"))
+
+
 def resolve_night_quote(symbol, fallback_price, now_utc=None, fetcher=None):
-    """夜盘取价统一入口。
+    """夜盘取价统一入口（CNBC 优先 → Tiingo 降级）。
 
     非夜盘 ⇒ 不触网、fresh=True、原样用 Nasdaq/东财序列（现有行为零改动）。
-    夜盘   ⇒ 有新鲜 Tiingo 价用它；否则 fresh=False 让调用方 fail-closed。
+    夜盘   ⇒ 有新鲜真实盘口价用它；否则 fresh=False 让调用方 fail-closed。
     """
     session = us_session_at(now_utc)
     base = {"session": session, "price": float(fallback_price),
@@ -279,15 +402,19 @@ def resolve_night_quote(symbol, fallback_price, now_utc=None, fetcher=None):
             "open": None, "high": None, "low": None}
     if session != "overnight":
         return base
-    fn = fetcher or fetch_quote
+    fn = fetcher or fetch_live_quote
     q = fn(symbol, now_utc=now_utc)
     if q.get("ok"):
-        return dict(base, price=float(q["price"]), source="tiingo_24x5",
+        # 旧 mock fetcher 不带 source ⇒ 默认 tiingo_24x5（保持既有测试语义）；
+        # 真源 fetch_live_quote 一定带 source（cnbc / tiingo_24x5），按实际记。
+        return dict(base, price=float(q["price"]), source=q.get("source") or "tiingo_24x5",
                     fresh=True, stale_sec=q.get("stale_sec"),
                     note=q.get("note") or "",
                     **{k: q.get(k) for k in
                        ("raw_ts", "prev_close", "prev_date", "bid", "ask",
-                        "spread", "volume", "open", "high", "low")})
+                        "spread", "volume", "open", "high", "low",
+                        "source_label", "session", "changetype", "change_pct",
+                        "last_timedate")})
     return dict(base, fresh=False, source="nasdaq_static",
                 stale_sec=q.get("stale_sec"),
                 note=q.get("note") or "夜盘无实时报价")
@@ -332,7 +459,7 @@ def apply_night_quote(day, symbol, allow=True, resolver=None, now_utc=None):
     day["night_quote"] = q
     day["quote_fresh"] = bool(q.get("fresh"))
     day["quote_note"] = q.get("note") or ""
-    if q.get("fresh") and q.get("source") == "tiingo_24x5":
+    if q.get("fresh") and q.get("source") in ("cnbc", "tiingo_24x5"):
         et = _et_datetime(now_utc)
         px = float(q["price"])
         mins.append({"t": "%02d:%02d" % (et.hour, et.minute),
@@ -372,8 +499,8 @@ def refine_night_spot(symbol, spot, meta=None, allow=True, resolver=None, now_ut
     meta.update(quote_fresh=fresh,
                 quote_note=(q.get("note") or "") if not fresh else "",
                 night_quote=q)
-    if fresh and q.get("source") == "tiingo_24x5" and q.get("price"):
-        meta["spot_source"] = "tiingo_24x5"
+    if fresh and q.get("source") in ("cnbc", "tiingo_24x5") and q.get("price"):
+        meta["spot_source"] = q.get("source")
         return float(q["price"]), meta
     return spot, meta
 
@@ -415,15 +542,19 @@ def main(argv=None):
         print("  %s" % q["note"])
     if q["session"] == "overnight" and not q["fresh"]:
         print("  ⇒ 美股决策将 fail-closed：不出可执行买单（脚本仍正常运行）。")
+        print("  夜盘双源：CNBC 盘口（免 key，无需配置）+ Tiingo 合成参考价（需 TIINGO_TOKEN）。")
         if not out["token_configured"]:
             print("  注册 %s → 右上角 Sign-up（免费 Starter）→ 验证邮箱 → %s"
                   % (TIINGO_SIGNUP, TIINGO_TOKEN_PAGE))
             print("  再把 TIINGO_TOKEN=... 写进仓库根 .env.local（已被 .gitignore 忽略）；"
                   "入库的 .env 是零密钥模板。")
     elif q["session"] == "overnight":
-        print("  ⚑ 合成参考价非可成交盘口，限价单按券商 BOATS 盘口校准。")
+        if q["source"] == "cnbc":
+            print("  ⚑ CNBC 真实盘口成交价（Last NASDAQ LS / Arca + CTA 量），可直接用于限价单校准。")
+        else:
+            print("  ⚑ Tiingo 合成参考价非可成交盘口，限价单按券商 BOATS 盘口校准。")
     else:
-        print("  非夜盘时段：沿用 Nasdaq/东财分钟线，不消耗 Tiingo 配额。")
+        print("  非夜盘时段：沿用 Nasdaq/东财分钟线，不触网。")
     return 0
 
 
