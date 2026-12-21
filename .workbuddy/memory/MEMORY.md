@@ -35,6 +35,7 @@
 | `bank-crowding` | 银行 / 护盘 / 出清 / 拐点 |
 | `semiconductor-structure` | 芯片行业 / 卡脖子 / 产能 |
 | `litho-stock-map` | 光刻机零件标的卡位 |
+| `xinkailai-chain` | 新凯来概念分级 S/A/B/C/D（权威入库版 `references/xinkailai-chain.md`；核查口径 AGENTS §1d-4 + `gates/evidence_policy.py`） |
 | `foundry-bottleneck-2026` | AI设计平权 / 为什么卡制造 |
 | `chase-vs-pullback` | 普涨日 / D0次日追不追 |
 | `december-seasonality` | 12月传统 / 年底防守 |
