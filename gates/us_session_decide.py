@@ -93,7 +93,7 @@ from open_playbook import long_rr, RR_QUALIFIED, max_entry_for_rr
 from rr_core import TRIAL_RR, MIN_RR
 
 UA = {"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"}
-DEFAULT_ACCOUNT = 4694.80          # 美股账户总额（memory：单笔预算 1.5%=$70.42）
+DEFAULT_ACCOUNT = 4694.80          # 回测默认（历史口径，非当前账户）；当前账户见 account_config / .env US_ACCOUNT=4992
 
 
 # ───────────────────────── 数据层 ─────────────────────────

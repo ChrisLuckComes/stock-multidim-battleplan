@@ -47,7 +47,7 @@ DOTENV_FILES = (".env.local", ".env")
 # 只在「env 与两层 dotenv 都没有这个键」时生效。改这里等于改「未配置时的行为」。
 DEFAULTS = {
     "ash_account": 50000,      # A 股单票探测默认账户（CLI --account）
-    "us_account": 4694.80,     # 美股默认账户美元（CLI --us-account；老罗全额）
+    "us_account": 4992.00,     # 美股默认账户美元（CLI --us-account；老罗全额，2026-12-22 更新）
     "ash_primary": 50000,      # 主力额度
     "ash_reserve": 50000,      # 后备（备用）额度
     "ash_single_abs": 50000,   # 单笔绝对额硬顶
