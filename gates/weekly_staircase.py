@@ -8,6 +8,9 @@
 本模块只描述当前处在台阶的哪一段，以及上一段上涨幅度/周数、
 整理周数与区间收窄程度。不产生买卖结论，不把下跌台阶当成做空信号。
 由 gates/wyckoff_stage.py 消费，用来把威科夫阶段分得更细。
+
+台阶腿按时间从左到右切，起止日期不得颠倒。当前相位看近 52 周高低点：
+距高点只回撤几个百分点时，不得标成下跌中整理。
 """
 from __future__ import annotations
 
@@ -27,13 +30,16 @@ MIN_WEEKS = 16
 PAUSE_WEEKS = 3
 IMPULSE_MIN = 0.25
 HEALTHY_DD = 0.32
+NEAR_HIGH = 0.08
 REBREAK_BUF = 0.01
 REBREAK_FRESH = 2
 TOPPING_MIN_WEEKS = 4
 TOPPING_REBOUND = 0.92
 TOPPING_PULLBACK = 0.82
 DOWN_IMPULSE_MIN = 0.18
-RECLAIM_BUF = 0.02
+CYCLE_WEEKS = 52
+CONS_MAX_WEEKS = 26
+BASE_RANGE_MAX = 22.0
 
 
 def _num(v):
@@ -110,10 +116,24 @@ def _narrowing(weeks):
     return r2 / r1
 
 
-def _cycle_high(weeks):
-    hi = max(w["h"] for w in weeks)
-    idx = max(i for i, w in enumerate(weeks) if w["h"] == hi)
+def _window_high(weeks, lookback=CYCLE_WEEKS):
+    start = max(0, len(weeks) - lookback)
+    hi = max(w["h"] for w in weeks[start:])
+    idx = max(i for i in range(start, len(weeks)) if weeks[i]["h"] == hi)
     return hi, idx, weeks[idx]["d"]
+
+
+def _step(kind, weeks, start, end, pct=None):
+    if start > end:
+        start, end = end, start
+    start = max(0, int(start))
+    end = min(len(weeks) - 1, int(end))
+    return {
+        "kind": kind, "start": start, "end": end,
+        "start_d": weeks[start]["d"], "end_d": weeks[end]["d"],
+        "pct": None if pct is None else round(pct, 2),
+        "weeks": max(1, end - start + 1),
+    }
 
 
 def detect(bars):
@@ -123,12 +143,12 @@ def detect(bars):
     if n < MIN_WEEKS:
         return _unknown("周线不足 %d<%d" % (n, MIN_WEEKS), n)
 
-    cycle_high, cycle_idx, cycle_date = _cycle_high(weeks)
+    cycle_high, cycle_idx, cycle_date = _window_high(weeks, CYCLE_WEEKS)
     last = weeks[-1]
     dd = (last["c"] / cycle_high - 1.0) * 100.0 if cycle_high else None
     steps = _walk(weeks)
     phase, cons_start, cons_end, note = _current_phase(
-        weeks, steps, cycle_idx, cycle_high, dd)
+        weeks, cycle_idx, cycle_high, dd)
 
     impulse_pct = impulse_weeks = None
     for s in reversed(steps):
@@ -151,6 +171,11 @@ def detect(bars):
     elif phase in ("down_impulse", "down_consolidation", "down_break"):
         regime = "down"
 
+    pub_steps = []
+    for s in steps[-10:]:
+        row = {k: s[k] for k in ("kind", "start_d", "end_d", "pct", "weeks") if k in s}
+        pub_steps.append(row)
+
     return {
         "ok": True, "reason": None, "weeks": n,
         "phase": phase, "phase_cn": PHASES.get(phase, phase),
@@ -164,78 +189,83 @@ def detect(bars):
         "cycle_high_date": cycle_date,
         "drawdown_from_cycle_high_pct": _r2(dd, 1),
         "steps_up": steps_up,
-        "steps": [{k: s[k] for k in ("kind", "start_d", "end_d", "pct", "weeks")
-                   if k in s} for s in steps[-10:]],
+        "steps": pub_steps,
         "note": note,
         "is_short_signal": False,
     }
 
 
-def _step(kind, weeks, start, end, pct=None):
-    start = max(0, start)
-    end = min(len(weeks) - 1, end)
-    return {
-        "kind": kind, "start": start, "end": end,
-        "start_d": weeks[start]["d"], "end_d": weeks[end]["d"],
-        "pct": None if pct is None else round(pct, 2),
-        "weeks": max(1, end - start + 1),
-    }
-
-
 def _walk(weeks):
-    """状态机：上涨台阶与下跌台阶可互相切换，收复前高后重新数上涨。"""
+    """从左到右切台阶腿。低点下标不晚于高点，高点下标不晚于随后低点。"""
     n = len(weeks)
     steps = []
     i = 0
     guard = 0
-    while i < n and guard < n * 4:
+    while i < n and guard < n * 3:
         guard += 1
-        found = _find_impulse_up(weeks, i)
+        found = _impulse_up_from(weeks, i)
         if found is None:
+            steps.extend(_walk_down(weeks, i))
             break
-        lo_i, hi_i, lo, hi, end_i, still_open = found
+        lo_i, hi_i, lo, hi, still_open = found
         steps.append(_step("impulse_up", weeks, lo_i, hi_i, (hi / lo - 1.0) * 100.0))
         if still_open:
             break
-        cons = _read_up_pause(weeks, hi_i, hi)
-        if cons is None:
+        cons_start = hi_i + 1
+        if cons_start >= n:
             break
-        kind, c0, c1, event_i = cons
-        if kind == "up_consolidation" and c1 >= c0:
-            steps.append(_step(kind, weeks, c0, c1))
-        elif kind in ("topping", "down_impulse") and c1 >= c0:
-            steps.append(_step(kind, weeks, c0, c1))
-        if event_i is None:
-            break
-        if event_i < n and weeks[event_i]["c"] > hi * (1.0 + REBREAK_BUF):
+        event, event_i, cons_end = _pause_after_high(weeks, hi_i, hi)
+        if event == "rebreak":
+            if cons_end >= cons_start:
+                steps.append(_step("up_consolidation", weeks, cons_start, cons_end))
             steps.append(_step("rebreak", weeks, event_i, event_i))
             i = event_i
             continue
-        # 向下破位，进入下跌台阶；收复前高则回到上涨
-        down_steps, resume_i = _walk_down(weeks, event_i, hi)
-        steps.extend(down_steps)
-        if resume_i is None:
+        if event == "topping":
+            if cons_end >= cons_start:
+                steps.append(_step("topping", weeks, cons_start, cons_end))
+            i = event_i
+            steps.extend(_walk_down(weeks, i))
+        elif event == "down_impulse":
+            i = event_i
+            steps.extend(_walk_down(weeks, i))
+        elif event == "up_consolidation":
+            if cons_end >= cons_start:
+                steps.append(_step("up_consolidation", weeks, cons_start, cons_end))
             break
-        i = resume_i
+        else:
+            break
+        if event in ("down_impulse", "topping"):
+            # 下跌后若走出新的上涨腿，从修复低点之后继续
+            resume = _resume_after_down(weeks, i)
+            if resume is None or resume <= i:
+                break
+            i = resume
+            continue
+        break
     return steps
 
 
-def _find_impulse_up(weeks, start):
-    """从 start 起找下一段涨幅达到门槛的上涨。返回低点/高点下标与是否仍在推进。"""
+def _impulse_up_from(weeks, start):
+    """从 start 向右找一段低点到高点的上涨。返回 (lo_i, hi_i, lo, hi, still_open)。"""
     n = len(weeks)
-    if start >= n:
+    if start >= n - 1:
         return None
     lo_i = start
     lo = weeks[start]["l"]
+    # 起涨前允许低点后移，但低点必须出现在高点之前
+    j = start
     hi_i = start
     hi = weeks[start]["h"]
     last_high_i = start
-    j = start
     while j < n:
-        # 尚未创出有效新高前，允许低点下移，把起点放到真正的起涨低点
-        if weeks[j]["l"] < lo and hi / max(lo, 1e-9) - 1.0 < IMPULSE_MIN:
+        gain_now = hi / lo - 1.0 if lo else 0.0
+        if weeks[j]["l"] < lo and gain_now < IMPULSE_MIN:
             lo = weeks[j]["l"]
             lo_i = j
+            hi = weeks[j]["h"]
+            hi_i = j
+            last_high_i = j
         if weeks[j]["h"] > hi:
             hi = weeks[j]["h"]
             hi_i = j
@@ -243,101 +273,80 @@ def _find_impulse_up(weeks, start):
         gain = hi / lo - 1.0 if lo else 0.0
         paused = (j - last_high_i) >= PAUSE_WEEKS
         dropped = bool(hi) and weeks[j]["c"] <= hi * (1.0 - HEALTHY_DD)
-        if gain >= IMPULSE_MIN and (paused or dropped):
-            return lo_i, hi_i, lo, hi, j, False
-        if gain >= IMPULSE_MIN and j == n - 1:
+        if gain >= IMPULSE_MIN and hi_i >= lo_i and (paused or dropped):
+            return lo_i, hi_i, lo, hi, False
+        if gain >= IMPULSE_MIN and hi_i >= lo_i and j == n - 1:
             still_open = (j - last_high_i) < PAUSE_WEEKS and not dropped
-            return lo_i, hi_i, lo, hi, j, still_open
+            return lo_i, hi_i, lo, hi, still_open
         j += 1
     return None
 
 
-def _read_up_pause(weeks, hi_i, impulse_high):
-    """上涨高点之后：健康整理、再突破、筑顶或向下破位。
-
-    返回 (kind, cons_start, cons_end, event_i)。
-    event_i 为再突破或破位发生的周；走到尽头则为 None。
-    """
+def _pause_after_high(weeks, hi_i, impulse_high):
+    """高点之后：整理、再突破、筑顶或向下破位。"""
     n = len(weeks)
     cons_start = hi_i + 1
-    if cons_start >= n:
-        return "up_consolidation", hi_i, hi_i, None
-    box_high = impulse_high
     k = cons_start
     while k < n:
         close = weeks[k]["c"]
         weeks_in = k - cons_start + 1
-        if close > box_high * (1.0 + REBREAK_BUF):
-            kind = "up_consolidation" if weeks_in > 1 else "rebreak"
-            cons_end = k - 1 if k > cons_start else cons_start
-            return kind, cons_start, cons_end, k
-        if close <= box_high * (1.0 - HEALTHY_DD):
+        if close > impulse_high * (1.0 + REBREAK_BUF):
+            return "rebreak", k, k - 1
+        if close <= impulse_high * (1.0 - HEALTHY_DD):
             rebound_high = max(weeks[t]["h"] for t in range(cons_start, k + 1))
             pull_low = min(weeks[t]["l"] for t in range(cons_start, k + 1))
             if (weeks_in >= TOPPING_MIN_WEEKS
-                    and rebound_high < box_high * TOPPING_REBOUND
-                    and pull_low < box_high * TOPPING_PULLBACK):
-                return "topping", cons_start, k, k
-            return "down_impulse", cons_start, k, k
+                    and rebound_high < impulse_high * TOPPING_REBOUND
+                    and pull_low < impulse_high * TOPPING_PULLBACK):
+                return "topping", k, k
+            return "down_impulse", k, k
         k += 1
-    weeks_in = n - cons_start
-    rebound_high = max(weeks[t]["h"] for t in range(cons_start, n))
-    pull_low = min(weeks[t]["l"] for t in range(cons_start, n))
-    if (weeks_in >= TOPPING_MIN_WEEKS
-            and rebound_high < box_high * TOPPING_REBOUND
-            and pull_low < box_high * TOPPING_PULLBACK):
-        return "topping", cons_start, n - 1, None
-    return "up_consolidation", cons_start, n - 1, None
+    return "up_consolidation", n - 1, n - 1
 
 
-def _walk_down(weeks, start, origin_high):
-    """破位后的下跌台阶。若收盘收复破位前高，返回恢复上涨的周下标。"""
+def _walk_down(weeks, start):
     n = len(weeks)
     steps = []
     i = start
     guard = 0
-    while i < n and guard < n * 3:
+    while i < n and guard < n * 2:
         guard += 1
-        if weeks[i]["c"] >= origin_high * (1.0 - RECLAIM_BUF):
-            return steps, i
-        found = _find_impulse_down(weeks, i)
+        found = _impulse_down_from(weeks, i)
         if found is None:
-            steps.append(_step("down_impulse", weeks, i, n - 1))
-            return steps, None
-        hi_i, lo_i, hi, lo, end_i, still_open = found
-        drop_pct = (1.0 - lo / hi) * 100.0 if hi else None
-        steps.append(_step("down_impulse", weeks, hi_i, lo_i, drop_pct))
-        if still_open:
-            return steps, None
+            break
+        hi_i, lo_i, hi, lo, still_open = found
+        drop = (1.0 - lo / hi) * 100.0 if hi else None
+        if drop is None or drop < DOWN_IMPULSE_MIN * 100.0:
+            break
+        steps.append(_step("down_impulse", weeks, hi_i, lo_i, drop))
+        if still_open or lo_i + 1 >= n:
+            break
         cons_start = lo_i + 1
-        if cons_start >= n:
-            return steps, None
         box_low = lo
-        box_high = weeks[cons_start]["h"]
         k = cons_start
-        resolved = False
+        broke = False
         while k < n:
-            box_high = max(box_high, weeks[k]["h"])
-            close = weeks[k]["c"]
-            if close >= origin_high * (1.0 - RECLAIM_BUF):
-                if k > cons_start:
+            if weeks[k]["c"] < box_low * (1.0 - REBREAK_BUF) and k > cons_start:
+                if k - 1 >= cons_start:
                     steps.append(_step("down_consolidation", weeks, cons_start, k - 1))
-                return steps, k
-            if close < box_low * (1.0 - REBREAK_BUF) and k > cons_start:
-                steps.append(_step("down_consolidation", weeks, cons_start, k - 1))
                 steps.append(_step("down_break", weeks, k, k))
                 i = k
-                resolved = True
+                broke = True
                 break
+            # 收盘重新站上这段下跌的起点高点，结束下跌腿
+            if weeks[k]["c"] >= hi * (1.0 - 0.02):
+                if k - 1 >= cons_start:
+                    steps.append(_step("down_consolidation", weeks, cons_start, k - 1))
+                return steps
             k += 1
-        if resolved:
+        if broke:
             continue
         steps.append(_step("down_consolidation", weeks, cons_start, n - 1))
-        return steps, None
-    return steps, None
+        break
+    return steps
 
 
-def _find_impulse_down(weeks, start):
+def _impulse_down_from(weeks, start):
     n = len(weeks)
     if start >= n:
         return None
@@ -348,9 +357,14 @@ def _find_impulse_down(weeks, start):
     last_low_i = start
     j = start
     while j < n:
-        if weeks[j]["h"] > hi and (1.0 - lo / max(hi, 1e-9)) < DOWN_IMPULSE_MIN:
+        drop_now = 1.0 - lo / hi if hi else 0.0
+        # 下跌尚未达到门槛前，高点可以后移，但高点不得晚于最终低点
+        if weeks[j]["h"] > hi and drop_now < DOWN_IMPULSE_MIN:
             hi = weeks[j]["h"]
             hi_i = j
+            lo = weeks[j]["l"]
+            lo_i = j
+            last_low_i = j
         if weeks[j]["l"] < lo:
             lo = weeks[j]["l"]
             lo_i = j
@@ -358,73 +372,112 @@ def _find_impulse_down(weeks, start):
         drop = 1.0 - lo / hi if hi else 0.0
         paused = (j - last_low_i) >= PAUSE_WEEKS
         bounced = bool(lo) and weeks[j]["c"] >= lo * (1.0 + DOWN_IMPULSE_MIN)
-        if drop >= DOWN_IMPULSE_MIN and (paused or bounced):
-            return hi_i, lo_i, hi, lo, j, False
-        if drop >= DOWN_IMPULSE_MIN and j == n - 1:
+        if drop >= DOWN_IMPULSE_MIN and lo_i >= hi_i and (paused or bounced):
+            return hi_i, lo_i, hi, lo, False
+        if drop >= DOWN_IMPULSE_MIN and lo_i >= hi_i and j == n - 1:
             still_open = (j - last_low_i) < PAUSE_WEEKS and not bounced
-            return hi_i, lo_i, hi, lo, j, still_open
+            return hi_i, lo_i, hi, lo, still_open
         j += 1
-    if n - 1 >= start:
-        return start, n - 1, weeks[start]["h"], min(w["l"] for w in weeks[start:]), n - 1, True
     return None
 
 
-def _current_phase(weeks, steps, cycle_idx, cycle_high, dd):
+def _resume_after_down(weeks, start):
+    """下跌后若出现新的上涨腿，返回该腿起点；否则 None。"""
+    found = _impulse_up_from(weeks, start)
+    if not found:
+        return None
+    lo_i, hi_i, lo, hi, still_open = found
+    if hi_i > lo_i and (hi / lo - 1.0) >= IMPULSE_MIN:
+        return lo_i
+    return None
+
+
+def _recent_low_after(weeks, high_idx):
+    if high_idx >= len(weeks) - 1:
+        return weeks[-1]["l"], len(weeks) - 1
+    lo = weeks[high_idx + 1]["l"]
+    lo_i = high_idx + 1
+    for i in range(high_idx + 1, len(weeks)):
+        if weeks[i]["l"] < lo:
+            lo, lo_i = weeks[i]["l"], i
+    return lo, lo_i
+
+
+def _basing(weeks, n=4):
+    seg = weeks[-n:] if len(weeks) >= n else weeks
+    rng = _range_pct(seg)
+    return rng is not None and rng <= BASE_RANGE_MAX
+
+
+def _current_phase(weeks, cycle_idx, cycle_high, dd):
     n = len(weeks)
     last_i = n - 1
-    if not steps:
-        return "none", None, None, "未识别出足够幅度的周线台阶"
-    last = steps[-1]
-    kind = last["kind"]
+    last_c = weeks[-1]["c"]
+    weeks_since_high = last_i - cycle_idx
+    dd_frac = (dd / 100.0) if dd is not None else 0.0
 
-    # 再突破只保留刚站上整理上沿的一两周，随后归入爆发上涨
-    for s in reversed(steps):
-        if s["kind"] == "rebreak" and (last_i - s["end"]) < REBREAK_FRESH:
-            if kind in ("rebreak", "impulse_up"):
-                return "rebreak", None, None, "整理后收盘重新站上前一段整理上沿"
-        if s["kind"] == "rebreak":
-            break
+    if _fresh_rebreak(weeks):
+        return "rebreak", None, None, "整理后收盘重新站上前一段整理上沿"
 
-    if kind == "rebreak":
-        kind = "impulse_up"
+    if dd_frac >= -NEAR_HIGH:
+        if weeks_since_high >= PAUSE_WEEKS:
+            c0 = min(cycle_idx + 1, last_i)
+            return ("up_consolidation", c0, last_i,
+                    "上涨后的整理，用来准备下一次入场，不在爆发中途追")
+        return "impulse_up", None, None, "周线处于爆发上涨段"
 
-    if kind == "up_consolidation":
-        c0, c1 = last["start"], last["end"]
-        rebound_high = max(w["h"] for w in weeks[c0:c1 + 1])
-        pull_low = min(w["l"] for w in weeks[c0:c1 + 1])
-        weeks_since_high = last_i - cycle_idx
-        near_high = dd is not None and dd > -HEALTHY_DD * 100
+    if dd_frac >= -HEALTHY_DD:
+        pull_low, _ = _recent_low_after(weeks, cycle_idx)
+        rebound_high = max(w["h"] for w in weeks[cycle_idx:])
+        c0 = min(cycle_idx + 1, last_i)
         if (weeks_since_high >= TOPPING_MIN_WEEKS
                 and rebound_high < cycle_high * TOPPING_REBOUND
-                and pull_low < cycle_high * TOPPING_PULLBACK
-                and near_high):
-            return "topping", c0, c1, "高点后反抽未创新高，趋势进入筑顶观察"
-        return ("up_consolidation", c0, c1,
+                and pull_low < cycle_high * TOPPING_PULLBACK):
+            return "topping", c0, last_i, "高点后反抽未创新高，趋势进入筑顶观察"
+        return ("up_consolidation", c0, last_i,
                 "上涨后的整理，用来准备下一次入场，不在爆发中途追")
 
-    if kind == "topping":
-        return "topping", last["start"], last["end"], "上涨后筑顶，尚未确认向下破位"
-    if kind == "impulse_up":
-        return "impulse_up", None, None, "周线处于爆发上涨段"
-    if kind == "down_consolidation":
-        c0, c1 = last["start"], last["end"]
-        rebound_high = max(w["h"] for w in weeks[c0:c1 + 1])
-        pull_low = min(w["l"] for w in weeks[c0:c1 + 1])
-        weeks_since_high = last_i - cycle_idx
-        near_high = dd is not None and dd > -HEALTHY_DD * 100
-        # 急跌后反抽回到高点附近、但未创新高：仍按筑顶读，不把反抽当成新的上涨台阶
-        if (weeks_since_high >= TOPPING_MIN_WEEKS
-                and rebound_high < cycle_high * TOPPING_REBOUND
-                and pull_low < cycle_high * TOPPING_PULLBACK
-                and near_high):
-            return "topping", c0, c1, "高点后反抽未创新高，趋势进入筑顶观察"
-        return ("down_consolidation", c0, c1,
-                "顶部破位后的下跌整理，不是上涨趋势中的健康停顿")
-    if kind == "down_break":
-        return "down_break", None, None, "下跌整理后再破位，上涨趋势已结束"
-    if kind == "down_impulse":
+    low_after, low_idx = _recent_low_after(weeks, cycle_idx)
+    drop_from_high = 1.0 - low_after / cycle_high if cycle_high else 0.0
+    weeks_since_low = last_i - low_idx
+    # 当前下跌腿：从高点后的反抽高点或 52 周高点之后算
+    leg_high = max(w["h"] for w in weeks[cycle_idx:])
+    drop_now = 1.0 - last_c / leg_high if leg_high else 0.0
+
+    basing = _basing(weeks, 4) or weeks_since_low >= PAUSE_WEEKS
+    still_falling = (weeks_since_low < PAUSE_WEEKS
+                     and last_c <= low_after * 1.05
+                     and drop_now >= DOWN_IMPULSE_MIN
+                     and not _basing(weeks, 3))
+    if still_falling and drop_from_high >= DOWN_IMPULSE_MIN:
         return "down_impulse", None, None, "顶部或整理破位后的急跌"
-    return "none", None, None, "未识别出足够幅度的周线台阶"
+
+    cons_start = min(low_idx + 1, last_i) if weeks_since_low >= 1 else max(0, last_i - 3)
+    if last_i - cons_start + 1 > CONS_MAX_WEEKS:
+        cons_start = last_i - CONS_MAX_WEEKS + 1
+    if basing or last_c > low_after * 1.03:
+        return ("down_consolidation", cons_start, last_i,
+                "顶部破位后的下跌整理，不是上涨趋势中的健康停顿")
+    return "down_impulse", None, None, "顶部或整理破位后的急跌"
+
+
+def _fresh_rebreak(weeks):
+    n = len(weeks)
+    if n < PAUSE_WEEKS + 2:
+        return False
+    for age in range(REBREAK_FRESH):
+        i = n - 1 - age
+        if i < PAUSE_WEEKS:
+            continue
+        prior = weeks[max(0, i - 8):i]
+        if len(prior) < PAUSE_WEEKS:
+            continue
+        box_high = max(w["h"] for w in prior)
+        rng = _range_pct(prior)
+        if (weeks[i]["c"] > box_high * (1.0 + REBREAK_BUF)
+                and rng is not None and rng <= 35):
+            return True
+    return False
 
 
 def refine_wyckoff_detail(stage, sub_stage, stair):
@@ -434,6 +487,13 @@ def refine_wyckoff_detail(stage, sub_stage, stair):
     phase = stair.get("phase")
     if phase in (None, "unknown", "none"):
         return None
+    dd = stair.get("drawdown_from_cycle_high_pct")
+    if (dd is not None and dd >= -NEAR_HIGH * 100
+            and phase in ("down_consolidation", "down_impulse", "down_break")):
+        phase = "up_consolidation"
+    if stage == "markup" and phase in ("down_consolidation", "down_impulse", "down_break"):
+        # 威科夫已判上涨时，细分不得写成下跌中整理
+        phase = "up_consolidation"
     if stage == "markup" and phase == "up_consolidation":
         return "上涨中停顿/再吸筹"
     if stage == "markup" and phase == "impulse_up":
@@ -448,7 +508,7 @@ def refine_wyckoff_detail(stage, sub_stage, stair):
         return "下跌台阶"
     if stage in ("markdown", "transition", "distribution") and phase == "up_consolidation":
         return "周线仍像上涨后整理"
-    return stair.get("phase_cn")
+    return PHASES.get(phase, stair.get("phase_cn"))
 
 
 def summary_line(stair):

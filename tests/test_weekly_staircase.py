@@ -8,6 +8,7 @@
   - 既有突破/派发约定不被台阶改写。
 """
 import datetime as dt
+import json
 import os
 import sys
 
@@ -216,6 +217,57 @@ def test_down_detail_is_not_healthy_pause():
     })
     assert down_detail == "下跌中整理"
     assert markup_detail != down_detail
+
+
+def _review_bars():
+    fixture = os.path.join(_ROOT, "tests", "fixtures", "stair_review_bars_2026-12-24.json")
+    return json.load(open(fixture, encoding="utf-8"))
+
+
+def test_review_real_bars_stair_not_contradict_chart():
+    """审查样本：近高点的票不得标下跌中整理；steps 日期不得颠倒。"""
+    import json
+    data = _review_bars()
+    expect_wy = {
+        "SHOP": "transition",
+        "ANF": "markup",
+        "CRL": "markup",
+        "SNDK": "transition",
+        "NVDA": "markdown",
+        "MU": "transition",
+        "688981": "transition",
+        "300750": "markdown",
+    }
+    down_phases = ("down_consolidation", "down_impulse", "down_break")
+    for code, bars in data.items():
+        res = stage_of(bars, code=code)
+        stair = res["staircase"]
+        assert res["stage"] == expect_wy[code], (code, res["stage"], res["why"])
+        assert stair["is_short_signal"] is False
+        for s in stair.get("steps") or []:
+            assert s["start_d"] <= s["end_d"], (code, s)
+            if s["kind"] == "down_impulse" and s.get("pct") is not None:
+                assert s["pct"] >= 18.0, (code, s)
+        dd = stair.get("drawdown_from_cycle_high_pct")
+        if dd is not None and dd >= -8.0:
+            assert stair["phase"] not in down_phases, (code, stair["phase"], dd)
+            assert res.get("stage_detail") != "下跌中整理", (code, res.get("stage_detail"))
+        if res["stage"] == "markup":
+            assert stair["phase"] not in down_phases, (code, stair["phase"])
+            assert res.get("stage_detail") != "下跌中整理"
+
+    shop = stage_of(data["SHOP"], code="SHOP")
+    anf = stage_of(data["ANF"], code="ANF")
+    crl = stage_of(data["CRL"], code="CRL")
+    sndk = stage_of(data["SNDK"], code="SNDK")
+    catl = stage_of(data["300750"], code="300750")
+    assert shop["staircase"]["phase"] in ("rebreak", "impulse_up", "up_consolidation")
+    assert anf["staircase"]["phase"] in ("impulse_up", "up_consolidation", "rebreak")
+    assert crl["staircase"]["phase"] in ("impulse_up", "up_consolidation", "rebreak")
+    assert sndk["staircase"]["phase"] == "down_consolidation"
+    assert sndk["stage_detail"] == "下跌中整理"
+    # 300750 近端是底部横盘，不应再标跌幅不足 18% 的急跌
+    assert catl["staircase"]["phase"] == "down_consolidation"
 
 
 def test_fixture_wyckoff_stages_unchanged():
