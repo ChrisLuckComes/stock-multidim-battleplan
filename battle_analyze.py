@@ -2678,6 +2678,16 @@ def summarize(r):
             _wy.get("stage_cn"), _wy.get("phase_cn") or "",
             ("（%s）" % _wy.get("sub_stage")) if _wy.get("sub_stage") else "")
         L.append(" ★ 威科夫阶段：%s —— %s" % (_wy_head, _wy.get("why") or ""))
+        _stair = _wy.get("staircase") if isinstance(_wy.get("staircase"), dict) else None
+        if _stair:
+            try:
+                from gates.weekly_staircase import summary_line as _stair_line
+                _sl = _stair_line(_stair)
+            except Exception:                   # noqa: BLE001
+                _sl = "周线台阶：%s" % (_wy.get("stair_phase_cn") or "未知")
+            if _wy.get("stage_detail"):
+                _sl = "%s · 细分 %s" % (_sl, _wy.get("stage_detail"))
+            L.append("     %s（只作细分标注，不改买卖；下跌台阶不是做空信号）" % _sl)
         for _wa in (_wy.get("anchors") or [])[:2]:
             L.append("     证伪锚 %s=%s ⇒ %s" % (
                 _wa.get("name"), _wa.get("value"), _wa.get("rule")))
