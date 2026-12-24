@@ -270,6 +270,89 @@ def test_review_real_bars_stair_not_contradict_chart():
     assert catl["staircase"]["phase"] == "down_consolidation"
 
 
+def _last_week_date(bars):
+    from gates.weekly_staircase import resample_weekly
+    weeks = resample_weekly(bars[-640:] if len(bars) > 640 else bars)
+    return weeks[-1]["d"]
+
+
+def test_review_steps_reach_latest_and_match_phase():
+    """历史段落要走到最近一周，最后一段与当前阶段一致，上一段上涨不能停在多年前。"""
+    data = _review_bars()
+    for code, bars in data.items():
+        stair = detect(bars)
+        assert stair["ok"] is True, code
+        steps = stair.get("steps") or []
+        assert steps, code
+        for s in steps:
+            assert s["start_d"] <= s["end_d"], (code, s)
+        last = steps[-1]
+        assert last["kind"] == stair["phase"], (code, last, stair["phase"])
+        assert last["end_d"] == _last_week_date(bars), (code, last, _last_week_date(bars))
+        assert stair.get("last_impulse_end"), code
+        # 夹具末根在 2026-12，上一段上涨结束日不得早于 2024-12
+        assert stair["last_impulse_end"] >= "2024-12-01", (code, stair["last_impulse_end"])
+
+
+def test_full_history_does_not_keep_ipo_impulse():
+    """即使传入上市以来的长历史，上一段上涨也必须落在最近走势上。"""
+    data = _review_bars()
+    recent = data["ANF"]
+    old = []
+    px = 8.0
+    d0 = dt.date(1996, 9, 26)
+    # 上市初期先走一段旧的爆发，再横很多年，接到夹具
+    for i in range(80):
+        d = d0 + dt.timedelta(days=i)
+        if d.weekday() >= 5:
+            continue
+        c = px * (1.08 if i < 15 else 1.0)
+        old.append({"d": d.isoformat(), "o": px, "h": max(px, c) * 1.01,
+                    "l": min(px, c) * 0.99, "c": c, "v": 1_000_000.0})
+        px = c
+    # 用夹具首日前的交易日把旧段和近端接上，价格接到夹具开盘附近
+    bars = old + recent
+    stair = detect(bars)
+    assert stair["ok"] is True
+    assert stair["last_impulse_end"] >= "2024-12-01", stair
+    assert stair["steps"][-1]["kind"] == stair["phase"]
+    assert stair["steps"][-1]["end_d"] == _last_week_date(recent)
+    for s in stair["steps"]:
+        assert s["start_d"] <= s["end_d"], s
+        assert s["start_d"] >= "2024-01-01", s
+
+
+def test_topping_and_down_break_are_recognized():
+    """筑顶和再破位必须能被当前相位识别，不能一直是 0。"""
+    weeks, peak = _up_stair_weeks()
+    # 第二段爆发的周线高点高于收盘；筑顶样本从该高点之后立刻离开，不再贴着前高整理
+    bars_up = _daily_from_weeks(weeks)
+    from gates.weekly_staircase import resample_weekly
+    up_weeks = resample_weekly(bars_up)
+    peak_i = max(range(len(up_weeks)), key=lambda i: up_weeks[i]["h"])
+    peak_h = up_weeks[peak_i]["h"]
+    cut = up_weeks[peak_i]["d"]
+    weeks = weeks[:peak_i + 1]
+    for f in (0.88, 0.86, 0.87, 0.85, 0.84, 0.83):
+        c = peak_h * f
+        weeks.append((c * 1.005, peak_h * 0.89, peak_h * 0.78, c))
+    top = detect(_daily_from_weeks(weeks))
+    assert top["phase"] == "topping", top
+    assert top["steps"][-1]["kind"] == "topping"
+    assert top["is_short_signal"] is False
+
+    # 急跌后整理，再收盘跌破整理低点
+    weeks, _, low = _down_stair_weeks()
+    box_low = low * 0.98
+    o = weeks[-1][3]
+    c = box_low * 0.97
+    weeks.append((o, o * 1.01, c * 0.99, c))
+    brk = detect(_daily_from_weeks(weeks))
+    assert brk["phase"] == "down_break", brk
+    assert brk["steps"][-1]["kind"] == "down_break"
+    assert brk["is_short_signal"] is False
+
+
 def test_fixture_wyckoff_stages_unchanged():
     """台阶接入后，2026-11-23 三票既有阶段/子状态不得漂移。"""
     import json

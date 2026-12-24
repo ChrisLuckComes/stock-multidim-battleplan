@@ -124,6 +124,11 @@ def _week_end_indices(bars):
     return out
 
 
+def _years_before(as_of, years):
+    y, m, d = [int(x) for x in as_of[:10].split("-")]
+    return "%04d-%02d-%02d" % (y - years, m, d)
+
+
 def _fwd(closes, i, n):
     if i + n >= len(closes) or not closes[i]:
         return None
@@ -151,6 +156,22 @@ def audit_one(code, bars):
         issues.append("威科夫上涨却标下跌台阶/%s" % (detail or phase))
     if dd is not None and dd >= NEAR_HIGH and detail == "下跌中整理":
         issues.append("距高点 %.1f%% 细分仍是下跌中整理" % dd)
+    steps = stair.get("steps") or []
+    last = steps[-1] if steps else None
+    if not last:
+        issues.append("没有台阶段落")
+    else:
+        if last.get("kind") != phase:
+            issues.append("最后一段 %s 与当前阶段 %s 不一致" % (last.get("kind"), phase))
+        weeks = resample_weekly(use)
+        if weeks and last.get("end_d") != weeks[-1]["d"]:
+            issues.append("段落未走到最近一周 %s≠%s" % (last.get("end_d"), weeks[-1]["d"]))
+    imp_end = stair.get("last_impulse_end")
+    as_of = str(res.get("as_of") or use[-1]["d"])[:10]
+    if not imp_end:
+        issues.append("没有上一段上涨")
+    elif imp_end < _years_before(as_of, 2):
+        issues.append("上一段上涨停在 %s，早于约两年" % imp_end)
     return {
         "code": code,
         "as_of": res.get("as_of"),
@@ -279,8 +300,14 @@ def main(argv=None):
             print("  %s %s %s" % (row["code"], row["market"], row["reason"]))
 
     bad = [a for a in audits if a["issues"]]
+    stale = [a for a in audits if any("早于约两年" in x or "没有上一段上涨" in x for x in a["issues"])]
+    mismatch = [a for a in audits if any("不一致" in x or "未走到最近一周" in x for x in a["issues"])]
+    inverted = [a for a in audits if any("日期颠倒" in x for x in a["issues"])]
     print()
     print("标注矛盾 %d / %d" % (len(bad), len(audits)))
+    print("上一段上涨停在约两年之外 %d" % len(stale))
+    print("最后一段与当前阶段不一致或未走到最近一周 %d" % len(mismatch))
+    print("段落日期颠倒 %d" % len(inverted))
     for a in bad:
         print("  %s wy=%s stair=%s detail=%s dd=%s | %s" % (
             a["code"], a["stage"], a["stair_phase"], a["stage_detail"],
