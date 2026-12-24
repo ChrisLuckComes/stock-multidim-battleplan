@@ -1328,6 +1328,22 @@ def build_wyckoff(a, n):
                      "（%s）</p>" % (esc(why), esc(str(w.get("code") or ""))))
     else:
         parts.append("<p>%s</p>" % esc(why))
+        stair = w.get("staircase") if isinstance(w.get("staircase"), dict) else None
+        if stair:
+            try:
+                from gates.weekly_staircase import summary_line as _stair_line
+            except ImportError:
+                _stair_line = None
+            detail = str(w.get("stage_detail") or "")
+            line = _stair_line(stair) if _stair_line else (
+                "周线台阶：%s" % (stair.get("phase_cn") or "未知"))
+            if detail:
+                line = "%s · 细分 %s" % (line, detail)
+            parts.append("<p>%s</p>" % esc(line))
+            if stair.get("note"):
+                parts.append("<p class='note'>%s</p>" % esc(str(stair.get("note"))))
+            parts.append("<p class='note'>周线台阶只作阶段细分标注，"
+                         "不改买卖结论；下跌台阶不是做空信号。</p>")
         if anchors:
             parts.append("<table><tr><th>证伪锚</th><th>价位</th><th>触发后改判</th></tr>")
             for a_ in anchors:

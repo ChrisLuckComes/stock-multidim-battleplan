@@ -58,6 +58,10 @@
       就不再挂「派发」，交由下跌段描述（避免把废墟里的票长期标成顶部）。
   · 上涨段限制：距 60 日高回撤超过 −30% 时，即便 MA60/MA200 斜率仍向上
     （长周期斜率滞后，如 8 月低点后的 60 日斜率），也不再贴「上涨」标签。
+  · 周线台阶（2026-12-24）：日线聚合成周线后识别爆发上涨 / 上涨后整理 /
+    整理后再突破 / 筑顶 / 急跌 / 急跌后整理 / 再破位。只作阶段细分标注，
+    不改 stage 键，不改买卖或否决；下跌台阶只说明上涨趋势已结束或处于下跌，
+    不是做空信号。次新股日线不足 MIN_BARS 时整段威科夫（含台阶）都不判。
 
 CLI:
   python gates/wyckoff_stage.py 688981 603236 688018 [--json]
@@ -628,10 +632,27 @@ def classify(m):
                          "ma60_slope": sl["ma60_20d"], "drawdown": dd}, "anchors": []}
 
 
+def _staircase_of(bars, metrics_ok):
+    """日线样本够才做周线台阶；不够与威科夫同样 unknown，不臆造。"""
+    try:
+        from gates.weekly_staircase import detect as _stair_detect
+    except ImportError:  # noqa: BLE001
+        from weekly_staircase import detect as _stair_detect
+    if not metrics_ok:
+        return _stair_detect([])
+    return _stair_detect(bars)
+
+
 def stage_of(bars, code=None, name=None):
     """对外主入口：日线 bars → 完整标注结果（纯函数，不联网）。"""
     m = metrics(bars)
     c = classify(m)
+    stair = _staircase_of(bars, bool(m.get("ok")))
+    try:
+        from gates.weekly_staircase import refine_wyckoff_detail as _stair_detail
+    except ImportError:  # noqa: BLE001
+        from weekly_staircase import refine_wyckoff_detail as _stair_detail
+    detail = _stair_detail(c["stage"], c["sub"], stair)
     return {
         "code": _norm_code(code) if code else None,
         "name": name or code or "",
@@ -641,6 +662,10 @@ def stage_of(bars, code=None, name=None):
         "phase": c["phase"],
         "phase_cn": PHASE_CN[c["phase"]],
         "sub_stage": c["sub"],
+        "stage_detail": detail,
+        "staircase": stair,
+        "stair_phase": stair.get("phase"),
+        "stair_phase_cn": stair.get("phase_cn"),
         "why": c["why"],
         "metrics": m,
         "anchors": c["anchors"],
@@ -710,6 +735,19 @@ def render(res):
         lines.append("量价：今日量比 %s，下影 %s%%；近60日事件 %s"
                      % (m["volume"]["today_vr"], m["today"]["low_shadow"],
                         ",".join(e["cn"] + "@" + e["d"] for e in m["events"][-6:]) or "无"))
+    try:
+        from gates.weekly_staircase import summary_line as _stair_line
+    except ImportError:  # noqa: BLE001
+        from weekly_staircase import summary_line as _stair_line
+    stair = res.get("staircase")
+    if stair:
+        extra = ""
+        if res.get("stage_detail"):
+            extra = " · 细分 %s" % res["stage_detail"]
+        lines.append(_stair_line(stair) + extra)
+        if stair.get("note"):
+            lines.append("台阶说明：" + stair["note"])
+        lines.append("⚑ 周线台阶只作阶段细分，不改买卖结论，下跌台阶不是做空信号。")
     if res.get("anchors"):
         lines.append("证伪锚：")
         for a in res["anchors"]:

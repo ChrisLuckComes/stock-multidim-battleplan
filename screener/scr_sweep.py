@@ -162,6 +162,9 @@ def _wy_one(code, name):
         "src": src, "why": why, "close": m.get("close"),
         "vs_ma20": (m.get("vs_ma") or {}).get("20"),
         "drawdown_from_high60": m.get("drawdown_from_high60"),
+        "stair_phase": r.get("stair_phase"),
+        "stair_phase_cn": r.get("stair_phase_cn"),
+        "stage_detail": r.get("stage_detail"),
         "life": life,
     }
 
@@ -264,7 +267,9 @@ def _rs_cell(r):
 
 def _wy_cell(r):
     w = r.get("wyckoff") or {}
-    return w.get("stage_cn") or "—"
+    nm = w.get("stage_cn") or "—"
+    detail = w.get("stage_detail") or w.get("stair_phase_cn")
+    return ("%s·%s" % (nm, detail)) if detail else nm
 
 
 def _chip_cell(r):
@@ -453,7 +458,9 @@ def render_report_html(rows, out_html, date=None):
         nm = w.get("stage_cn") or "—"
         cls = "bad" if st == "distribution" else ("ok2" if st in ("accumulation", "markup") else "mut")
         # ⚑ 不再逐行标 ⚑db（满屏噪音）；取数来源在页脚汇总，占比高才警告
-        return "<span class='%s'>%s</span>" % (cls, nm)
+        detail = w.get("stage_detail") or w.get("stair_phase_cn")
+        label = ("%s·%s" % (nm, detail)) if detail else nm
+        return "<span class='%s'>%s</span>" % (cls, label)
 
     def chipcell(r):
         s = r.get("scr") or {}
