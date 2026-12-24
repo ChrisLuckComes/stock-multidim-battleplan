@@ -189,6 +189,13 @@ def audit_one(code, bars):
         if s.get("kind") == "impulse_up" and (s.get("weeks") or 0) > IMPULSE_MAX_WEEKS:
             issues.append("超长 impulse_up %s %s..%s %s周" % (
                 s.get("kind"), s.get("start_d"), s.get("end_d"), s.get("weeks")))
+    for prev, nxt in zip(raw, raw[1:]):
+        if (prev.get("end_d") or "") > (nxt.get("start_d") or ""):
+            issues.append("相邻段落日期倒退 %s %s > %s %s" % (
+                prev.get("kind"), prev.get("end_d"), nxt.get("kind"), nxt.get("start_d")))
+        if prev.get("end") is not None and nxt.get("start") is not None and prev["end"] > nxt["start"]:
+            issues.append("相邻段落周下标倒退 %s %s > %s %s" % (
+                prev.get("kind"), prev.get("end"), nxt.get("kind"), nxt.get("start")))
     return {
         "code": code,
         "as_of": res.get("as_of"),
@@ -322,12 +329,14 @@ def main(argv=None):
     inverted = [a for a in audits if any("日期颠倒" in x for x in a["issues"])]
     raw_bad = [a for a in audits if any("原始" in x for x in a["issues"])]
     long_imp = [a for a in audits if any("超长 impulse_up" in x for x in a["issues"])]
+    overlap = [a for a in audits if any("倒退" in x for x in a["issues"])]
     print()
     print("标注矛盾 %d / %d" % (len(bad), len(audits)))
     print("上一段上涨停在约两年之外 %d" % len(stale))
     print("最后一段与当前阶段不一致或未走到最近一周 %d" % len(mismatch))
     print("原始段落与当前阶段不一致或未走到最近一周 %d" % len(raw_bad))
     print("段落中超长 impulse_up %d" % len(long_imp))
+    print("相邻段落倒退或重叠 %d" % len(overlap))
     print("段落日期颠倒 %d" % len(inverted))
     for a in bad:
         print("  %s wy=%s stair=%s detail=%s dd=%s | %s" % (

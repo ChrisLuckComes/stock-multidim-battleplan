@@ -605,13 +605,17 @@ def _finish_walk(weeks, steps):
     phase, c0, _c1, _note = _current_phase(weeks, cycle_idx, cycle_high, dd * 100.0)
     if phase == "topping" and out[-1]["kind"] != "topping" and dd < -NEAR_HIGH:
         start = c0 if c0 is not None else max(0, last_i - TOPPING_MIN_WEEKS + 1)
-        if out[-1]["start"] < start:
-            out[-1]["end"] = start - 1
-            out[-1]["end_d"] = weeks[start - 1]["d"]
-            out[-1]["weeks"] = start - out[-1]["start"]
-        elif out[-1]["start"] >= start:
+        start = max(0, min(int(start), last_i))
+        # 筑顶窗口可能早于已经切出的后续段落。只收掉与筑顶重叠的尾段，不把起点倒退接在后面。
+        while out and out[-1]["end"] >= start:
+            if out[-1]["start"] < start:
+                out[-1]["end"] = start - 1
+                out[-1]["end_d"] = weeks[start - 1]["d"]
+                out[-1]["weeks"] = start - out[-1]["start"]
+                break
             out.pop()
-        out.append(_step("topping", weeks, start, last_i))
+        if start <= last_i:
+            out.append(_step("topping", weeks, start, last_i))
     if phase == "down_break" and out[-1]["kind"] != "down_break":
         if out[-1]["start"] < last_i:
             out[-1]["end"] = last_i - 1

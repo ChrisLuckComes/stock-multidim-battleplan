@@ -338,10 +338,15 @@ def test_topping_and_down_break_are_recognized():
     for f in (0.88, 0.86, 0.87, 0.85, 0.84, 0.83):
         c = peak_h * f
         weeks.append((c * 1.005, peak_h * 0.89, peak_h * 0.78, c))
-    top = detect(_daily_from_weeks(weeks))
+    top_bars = _daily_from_weeks(weeks)
+    top = detect(top_bars)
     assert top["phase"] == "topping", top
     assert top["steps"][-1]["kind"] == "topping"
     assert top["is_short_signal"] is False
+    raw_top = _walk(resample_weekly(top_bars))
+    for prev, nxt in zip(raw_top, raw_top[1:]):
+        assert prev["end_d"] <= nxt["start_d"], (prev, nxt)
+        assert prev["end"] <= nxt["start"], (prev, nxt)
 
     # 急跌后整理，再收盘跌破整理低点
     weeks, _, low = _down_stair_weeks()
@@ -382,6 +387,10 @@ def test_raw_walk_reaches_latest_and_matches_phase():
             assert s["start_d"] <= s["end_d"], (code, s)
             if s["kind"] == "impulse_up":
                 assert s["weeks"] <= IMPULSE_MAX_WEEKS, (code, s)
+        for prev, nxt in zip(raw, raw[1:]):
+            assert prev["end_d"] <= nxt["start_d"], (code, prev, nxt)
+            assert prev["end"] <= nxt["start"], (code, prev, nxt)
+            assert prev["start"] <= nxt["start"], (code, prev, nxt)
         if code in expect_phase:
             assert stair["phase"] == expect_phase[code], (code, stair["phase"])
         dd = stair.get("drawdown_from_cycle_high_pct")
