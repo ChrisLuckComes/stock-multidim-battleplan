@@ -1,38 +1,114 @@
 # -*- coding: utf-8 -*-
-"""小样本历史检验：台阶整理后的再突破，后续是否好于爆发上涨中途。
+"""周线台阶历史检验与标注矛盾核对。
 
 口径
 ----
-- 样本：命令行给定代码；默认一小篮子 A 股 + 美股（含附图例子 SNDK，只作样本之一）
-- 时点：每周最后一根日线，用截至当日的 bars 做 detect（无未来函数）
-- 事件：
-    rebreak     = 整理后再突破当周
-    impulse_mid = 爆发上涨且上一段上涨已走满 3 周
+- 样本：美股池 watch/pool_us.json + A 股池 watch/watch_cn.json
+- 日线：fetch_bars；不足 MIN_BARS+40 的票排除并记录原因
+- 矛盾核对：用截至最后一根的日线做 stage_of，检查近高点/威科夫上涨
+  却被标成下跌中整理
+- 历史检验：每周最后一根，只用截至当日的 bars 做 detect（无未来函数）
 - 收益：该周收盘 → 之后 20 / 40 个交易日收盘
-- 只描述样本内差异，不据此改买卖闸门
+- 台阶只作标注，不改买卖闸门
 
 跑法：
   python research/bt_weekly_stair_2026-12-24.py
-  python research/bt_weekly_stair_2026-12-24.py SNDK NVDA 688018
+  python research/bt_weekly_stair_2026-12-24.py SNDK 688018
 """
 from __future__ import annotations
 
+import json
 import os
 import statistics as st
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from gates.weekly_staircase import detect, resample_weekly
-from gates.wyckoff_stage import MIN_BARS, fetch_bars
+from gates.wyckoff_stage import MIN_BARS, fetch_bars, stage_of
 
-DEFAULT_CODES = (
-    "SNDK", "NVDA", "AAPL", "AMD",
-    "688018", "688981", "300750", "600519",
-)
 FWD = (20, 40)
+NEED = MIN_BARS + max(FWD)
+BAR_CAP = 640
+CACHE_DIR = os.path.join(_ROOT, "data", "cache", "stair_bt_bars")
+PHASES = (
+    "rebreak",
+    "impulse_up",
+    "up_consolidation",
+    "topping",
+    "down_impulse",
+    "down_consolidation",
+    "down_break",
+)
+PHASE_CN = {
+    "rebreak": "整理后再突破",
+    "impulse_up": "爆发上涨",
+    "impulse_mid": "爆发上涨中途",
+    "up_consolidation": "上涨后整理",
+    "topping": "筑顶",
+    "down_impulse": "急跌",
+    "down_consolidation": "急跌后整理",
+    "down_break": "再破位",
+}
+DOWN_PHASES = ("down_impulse", "down_consolidation", "down_break")
+NEAR_HIGH = -8.0
+
+
+def _load_universe():
+    codes = []
+    seen = set()
+
+    def add(code, market):
+        c = str(code or "").strip()
+        if not c or c in seen:
+            return
+        seen.add(c)
+        codes.append((c, market))
+
+    us_path = os.path.join(_ROOT, "watch", "pool_us.json")
+    cn_path = os.path.join(_ROOT, "watch", "watch_cn.json")
+    if os.path.isfile(us_path):
+        us = json.load(open(us_path, encoding="utf-8"))
+        for row in us.get("pool") or []:
+            add(row.get("sym") or row.get("code"), "US")
+    if os.path.isfile(cn_path):
+        cn = json.load(open(cn_path, encoding="utf-8"))
+        for row in cn.get("pool") or []:
+            add(row.get("code"), "CN")
+    return codes
+
+
+def _cache_path(code):
+    safe = "".join(ch if ch.isalnum() else "_" for ch in code)
+    return os.path.join(CACHE_DIR, safe + ".json")
+
+
+def load_bars(code):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    path = _cache_path(code)
+    if os.path.isfile(path):
+        try:
+            bars = json.load(open(path, encoding="utf-8"))
+            if isinstance(bars, list) and bars:
+                return bars
+        except (OSError, ValueError):
+            pass
+    bars = fetch_bars(code, n=640) or []
+    slim = []
+    for b in bars:
+        if b.get("d") is None or b.get("c") is None:
+            continue
+        slim.append({
+            "d": str(b["d"])[:10],
+            "o": b.get("o"), "h": b.get("h"), "l": b.get("l"),
+            "c": b.get("c"), "v": b.get("v") or 0,
+        })
+    if slim:
+        json.dump(slim, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+    return slim
 
 
 def _week_end_indices(bars):
@@ -54,10 +130,40 @@ def _fwd(closes, i, n):
     return closes[i + n] / closes[i] - 1.0
 
 
-def collect(code):
-    bars = fetch_bars(code, n=640)
-    if len(bars) < MIN_BARS + max(FWD):
-        return [], "样本不足 %d" % len(bars)
+def audit_one(code, bars):
+    """当前标注是否和近端走势矛盾。"""
+    use = bars[-640:] if len(bars) > 640 else bars
+    res = stage_of(use, code=code)
+    stair = res.get("staircase") or {}
+    issues = []
+    for s in stair.get("steps") or []:
+        if s.get("start_d") and s.get("end_d") and s["start_d"] > s["end_d"]:
+            issues.append("steps日期颠倒 %s %s>%s" % (s.get("kind"), s["start_d"], s["end_d"]))
+        if s.get("kind") == "down_impulse" and s.get("pct") is not None and s["pct"] < 18:
+            issues.append("急跌幅度不足18% %.2f" % s["pct"])
+    dd = stair.get("drawdown_from_cycle_high_pct")
+    phase = stair.get("phase")
+    detail = res.get("stage_detail")
+    if dd is not None and dd >= NEAR_HIGH and phase in DOWN_PHASES:
+        issues.append("距周线高点仅 %.1f%% 却标 %s" % (dd, stair.get("phase_cn")))
+    if res.get("stage") == "markup" and (
+            phase in DOWN_PHASES or detail == "下跌中整理"):
+        issues.append("威科夫上涨却标下跌台阶/%s" % (detail or phase))
+    if dd is not None and dd >= NEAR_HIGH and detail == "下跌中整理":
+        issues.append("距高点 %.1f%% 细分仍是下跌中整理" % dd)
+    return {
+        "code": code,
+        "as_of": res.get("as_of"),
+        "stage": res.get("stage"),
+        "sub_stage": res.get("sub_stage"),
+        "stair_phase": phase,
+        "stage_detail": detail,
+        "dd": dd,
+        "issues": issues,
+    }
+
+
+def collect_events(code, bars):
     closes = [float(b["c"]) for b in bars]
     rows = []
     for i in _week_end_indices(bars):
@@ -67,24 +173,28 @@ def collect(code):
         if not stair.get("ok"):
             continue
         phase = stair.get("phase")
-        kind = None
-        if phase == "rebreak":
-            kind = "rebreak"
-        elif phase == "impulse_up" and (stair.get("last_impulse_weeks") or 0) >= 3:
-            kind = "impulse_mid"
-        if not kind:
+        kinds = []
+        if phase in PHASES:
+            kinds.append(phase)
+        if phase == "impulse_up" and (stair.get("last_impulse_weeks") or 0) >= 3:
+            kinds.append("impulse_mid")
+        if not kinds:
             continue
-        rec = {"code": code, "d": bars[i]["d"], "kind": kind}
+        fwd = {}
         ok = True
         for n in FWD:
             r = _fwd(closes, i, n)
             if r is None:
                 ok = False
                 break
-            rec["fwd%d" % n] = r
-        if ok:
+            fwd["fwd%d" % n] = r
+        if not ok:
+            continue
+        for kind in kinds:
+            rec = {"code": code, "d": bars[i]["d"], "kind": kind}
+            rec.update(fwd)
             rows.append(rec)
-    return rows, None
+    return rows
 
 
 def _summarize(rows, kind):
@@ -103,43 +213,114 @@ def _summarize(rows, kind):
     return item
 
 
+def _fmt(v, pct=True):
+    if v is None:
+        return "—"
+    if pct:
+        return "%+.2f%%" % v
+    return "%.1f%%" % v
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    codes = argv or list(DEFAULT_CODES)
-    all_rows = []
-    print("代码  状态")
-    for code in codes:
-        rows, err = collect(code)
-        if err:
-            print("%s  跳过（%s）" % (code, err))
-            continue
-        print("%s  事件 %d" % (code, len(rows)))
-        all_rows.extend(rows)
-    print()
-    print("事件合计 %d" % len(all_rows))
-    print("| 买点 | n | T+20 中位 | T+20 均值 | T+20 胜率 | T+40 中位 | T+40 均值 | T+40 胜率 |")
-    print("|---|---|---|---|---|---|---|---|")
-    labels = (("rebreak", "整理后再突破"), ("impulse_mid", "爆发上涨中途"))
-    summary = {}
-    for kind, cn in labels:
-        s = _summarize(all_rows, kind)
-        summary[kind] = s
-        def fmt(v, pct=True):
-            if v is None:
-                return "—"
-            return ("%+.2f%%" % v) if pct else ("%.1f%%" % v)
-        print("| %s | %d | %s | %s | %s | %s | %s | %s |" % (
-            cn, s["n"],
-            fmt(s["fwd20_median"]), fmt(s["fwd20_mean"]), fmt(s["fwd20_win"], False),
-            fmt(s["fwd40_median"]), fmt(s["fwd40_mean"]), fmt(s["fwd40_win"], False)))
-    a, b = summary.get("rebreak") or {}, summary.get("impulse_mid") or {}
-    if a.get("n") and b.get("n") and a.get("fwd20_median") is not None and b.get("fwd20_median") is not None:
-        diff = a["fwd20_median"] - b["fwd20_median"]
-        print()
-        print("T+20 中位差（再突破 − 爆发中途）= %+.2f pt；小样本，不改闸门。" % diff)
+    if argv:
+        universe = [(c, "US" if c.isalpha() else "CN") for c in argv]
     else:
-        print()
-        print("有效事件不足，不作对比结论，不改闸门。")
+        universe = _load_universe()
+
+    included = []
+    excluded = []
+    audits = []
+    events = []
+    print("候选 %d 只" % len(universe), flush=True)
+    fetched = {}
+    workers = 6
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(load_bars, code): (code, market) for code, market in universe}
+        done = 0
+        for fut in as_completed(futs):
+            code, market = futs[fut]
+            done += 1
+            try:
+                fetched[code] = fut.result() or []
+            except Exception as e:  # noqa: BLE001
+                fetched[code] = []
+                print("取数失败 %s %s" % (code, e), flush=True)
+            if done % 10 == 0 or done == len(universe):
+                print("取数 %d/%d" % (done, len(universe)), flush=True)
+
+    for i, (code, market) in enumerate(universe, 1):
+        bars = fetched.get(code) or []
+        if len(bars) > BAR_CAP:
+            bars = bars[-BAR_CAP:]
+        n = len(bars)
+        if n < NEED:
+            excluded.append({
+                "code": code, "market": market, "bars": n,
+                "reason": "日线不足 %d<%d" % (n, NEED),
+            })
+            print("[%d/%d] %s 排除 日线 %d" % (i, len(universe), code, n), flush=True)
+            continue
+        included.append({"code": code, "market": market, "bars": n,
+                         "as_of": bars[-1]["d"]})
+        audits.append(audit_one(code, bars))
+        events.extend(collect_events(code, bars))
+        print("[%d/%d] %s 纳入 日线 %d 截至 %s" % (
+            i, len(universe), code, n, bars[-1]["d"]), flush=True)
+
+    us_n = sum(1 for x in included if x["market"] == "US")
+    cn_n = sum(1 for x in included if x["market"] == "CN")
+    print()
+    print("纳入 %d 只（美股 %d / A股 %d），排除 %d 只" % (
+        len(included), us_n, cn_n, len(excluded)))
+    if excluded:
+        print("排除名单：")
+        for row in excluded:
+            print("  %s %s %s" % (row["code"], row["market"], row["reason"]))
+
+    bad = [a for a in audits if a["issues"]]
+    print()
+    print("标注矛盾 %d / %d" % (len(bad), len(audits)))
+    for a in bad:
+        print("  %s wy=%s stair=%s detail=%s dd=%s | %s" % (
+            a["code"], a["stage"], a["stair_phase"], a["stage_detail"],
+            a["dd"], "；".join(a["issues"])))
+
+    print()
+    print("事件合计 %d" % len(events))
+    print("| 相位 | n | T+20 中位 | T+20 均值 | T+20 胜率 | T+40 中位 | T+40 均值 | T+40 胜率 |")
+    print("|---|---|---|---|---|---|---|---|")
+    summary = {}
+    for kind in ("rebreak", "impulse_mid", "impulse_up", "up_consolidation",
+                 "topping", "down_impulse", "down_consolidation", "down_break"):
+        s = _summarize(events, kind)
+        summary[kind] = s
+        print("| %s | %d | %s | %s | %s | %s | %s | %s |" % (
+            PHASE_CN[kind], s["n"],
+            _fmt(s["fwd20_median"]), _fmt(s["fwd20_mean"]), _fmt(s["fwd20_win"], False),
+            _fmt(s["fwd40_median"]), _fmt(s["fwd40_mean"]), _fmt(s["fwd40_win"], False)))
+
+    a = summary.get("rebreak") or {}
+    b = summary.get("impulse_mid") or {}
+    print()
+    if a.get("n") and b.get("n") and a.get("fwd20_median") is not None and b.get("fwd20_median") is not None:
+        print("T+20 中位差（再突破 − 爆发中途）= %+.2f pt；只作观察，不改闸门。" % (
+            a["fwd20_median"] - b["fwd20_median"]))
+    else:
+        print("再突破或爆发中途样本不足，不作对比结论，不改闸门。")
+
+    out = {
+        "included": included,
+        "excluded": excluded,
+        "audits": audits,
+        "contradictions": bad,
+        "summary": summary,
+        "events_n": len(events),
+    }
+    cache_out = os.path.join(_ROOT, "data", "cache", "bt_weekly_stair_2026-12-24.json")
+    os.makedirs(os.path.dirname(cache_out), exist_ok=True)
+    json.dump(out, open(cache_out, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    print("明细已写 data/cache/bt_weekly_stair_2026-12-24.json")
     return 0
 
 
