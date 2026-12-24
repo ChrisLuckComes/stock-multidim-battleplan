@@ -27,7 +27,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from gates.weekly_staircase import detect, resample_weekly
+from gates.weekly_staircase import IMPULSE_MAX_WEEKS, detect, resample_weekly, _walk
 from gates.wyckoff_stage import MIN_BARS, fetch_bars, stage_of
 
 FWD = (20, 40)
@@ -172,6 +172,23 @@ def audit_one(code, bars):
         issues.append("没有上一段上涨")
     elif imp_end < _years_before(as_of, 2):
         issues.append("上一段上涨停在 %s，早于约两年" % imp_end)
+    weeks = resample_weekly(use)
+    raw = _walk(weeks) if weeks else []
+    if not raw:
+        issues.append("原始段落为空")
+    else:
+        if raw[-1].get("kind") != phase:
+            issues.append("原始最后一段 %s 与当前阶段 %s 不一致" % (raw[-1].get("kind"), phase))
+        if weeks and raw[-1].get("end_d") != weeks[-1]["d"]:
+            issues.append("原始段落未走到最近一周 %s≠%s" % (raw[-1].get("end_d"), weeks[-1]["d"]))
+        pub = [(s.get("kind"), s.get("start_d"), s.get("end_d")) for s in steps]
+        raw_tail = [(s.get("kind"), s.get("start_d"), s.get("end_d")) for s in raw[-10:]]
+        if pub != raw_tail:
+            issues.append("输出段落与原始推进不一致")
+    for s in raw:
+        if s.get("kind") == "impulse_up" and (s.get("weeks") or 0) > IMPULSE_MAX_WEEKS:
+            issues.append("超长 impulse_up %s %s..%s %s周" % (
+                s.get("kind"), s.get("start_d"), s.get("end_d"), s.get("weeks")))
     return {
         "code": code,
         "as_of": res.get("as_of"),
@@ -303,10 +320,14 @@ def main(argv=None):
     stale = [a for a in audits if any("早于约两年" in x or "没有上一段上涨" in x for x in a["issues"])]
     mismatch = [a for a in audits if any("不一致" in x or "未走到最近一周" in x for x in a["issues"])]
     inverted = [a for a in audits if any("日期颠倒" in x for x in a["issues"])]
+    raw_bad = [a for a in audits if any("原始" in x for x in a["issues"])]
+    long_imp = [a for a in audits if any("超长 impulse_up" in x for x in a["issues"])]
     print()
     print("标注矛盾 %d / %d" % (len(bad), len(audits)))
     print("上一段上涨停在约两年之外 %d" % len(stale))
     print("最后一段与当前阶段不一致或未走到最近一周 %d" % len(mismatch))
+    print("原始段落与当前阶段不一致或未走到最近一周 %d" % len(raw_bad))
+    print("段落中超长 impulse_up %d" % len(long_imp))
     print("段落日期颠倒 %d" % len(inverted))
     for a in bad:
         print("  %s wy=%s stair=%s detail=%s dd=%s | %s" % (

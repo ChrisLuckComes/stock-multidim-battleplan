@@ -16,7 +16,9 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from gates.weekly_staircase import detect, refine_wyckoff_detail
+from gates.weekly_staircase import (
+    IMPULSE_MAX_WEEKS, detect, refine_wyckoff_detail, resample_weekly, _walk,
+)
 from gates.wyckoff_stage import MIN_BARS, stage_of
 from gates.us_wyckoff import judge
 
@@ -351,6 +353,40 @@ def test_topping_and_down_break_are_recognized():
     assert brk["phase"] == "down_break", brk
     assert brk["steps"][-1]["kind"] == "down_break"
     assert brk["is_short_signal"] is False
+
+
+def test_raw_walk_reaches_latest_and_matches_phase():
+    """不经事后改写：原始段落走到最近一周，最后一段等于当前阶段，爆发不超过 16 周。"""
+    data = _review_bars()
+    expect_phase = {
+        "SHOP": "rebreak",
+        "ANF": "up_consolidation",
+        "CRL": "up_consolidation",
+        "SNDK": "down_consolidation",
+        "NVDA": "down_consolidation",
+        "MU": "down_consolidation",
+        "688981": "down_consolidation",
+        "300750": "down_consolidation",
+    }
+    for code, bars in data.items():
+        use = bars[-640:] if len(bars) > 640 else bars
+        weeks = resample_weekly(use)
+        raw = _walk(weeks)
+        stair = detect(bars)
+        assert raw, code
+        assert raw[-1]["kind"] == stair["phase"], (code, raw[-1], stair["phase"])
+        assert raw[-1]["end_d"] == weeks[-1]["d"], (code, raw[-1], weeks[-1]["d"])
+        assert stair["steps"][-1]["kind"] == raw[-1]["kind"]
+        assert stair["steps"][-1]["end_d"] == raw[-1]["end_d"]
+        for s in raw:
+            assert s["start_d"] <= s["end_d"], (code, s)
+            if s["kind"] == "impulse_up":
+                assert s["weeks"] <= IMPULSE_MAX_WEEKS, (code, s)
+        if code in expect_phase:
+            assert stair["phase"] == expect_phase[code], (code, stair["phase"])
+        dd = stair.get("drawdown_from_cycle_high_pct")
+        if dd is not None and dd >= -8.0:
+            assert stair["phase"] not in ("down_consolidation", "down_impulse", "down_break")
 
 
 def test_fixture_wyckoff_stages_unchanged():
