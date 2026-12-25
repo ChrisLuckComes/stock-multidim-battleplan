@@ -12,7 +12,9 @@
   python gates/weekly_base.py SNDK MU
   python gates/weekly_base.py --json
   python gates/weekly_base.py --pool watch/pool_us.json
+  python gates/weekly_base.py --pool watch/watch_cn.json
   python gates/weekly_base.py SNDK --data out_us/snap.json
+  python gates/weekly_base.py 300604
 """
 from __future__ import annotations
 
@@ -54,6 +56,25 @@ QUIET_NET_MAX = 0.25
 CONTRACT_RATIO = 0.85
 DRYUP_RATIO = 0.85
 FALL_PCT = 0.03
+# 第二段整理的上沿常出现在窗口前半，不必钉死在最初 3 周
+HIGH_FRONT_FRAC = 0.50
+# 台阶爬升：高点在右侧，但周振幅要紧、低点抬高、收盘贴近上沿
+STAIR_DEPTH_MAX = 0.28
+STAIR_NEAR_PCT = 0.08
+STAIR_MEDIAN_RANGE = 0.08
+STAIR_MIN_DOWN_WEEKS = 2
+# 深跌后收回：允许净涨幅超过安静底 25%，但末端要收成平台
+RECOVERY_NET_MAX = 0.48
+RECOVERY_CLIMB_MIN = 0.18
+RECOVERY_LATE_WEEKS = 4
+RECOVERY_LATE_RANGE = 0.55
+# 左侧冲高已过时，改用近端平台高点做 pivot
+PLATFORM_WEEKS = 6
+PLATFORM_GAP = 0.04
+PLATFORM_GAP_MAX = 0.10
+PLATFORM_NEAR = 0.88
+PLATFORM_PULLBACK = 0.12
+PLATFORM_EXTEND = 1.03
 
 
 def _num(v):
@@ -164,16 +185,157 @@ def _left_side_high(window):
     return False
 
 
-def _quiet(window, depth=None):
-    c0 = window[0]["c"]
-    c1 = window[-1]["c"]
-    if c0 <= 0:
+def _high_in_front_half(window):
+    """第二段整理允许上沿落在窗口前半，仍拒绝高点出现在右侧末端。"""
+    if not window:
         return False
-    net = abs(c1 / c0 - 1.0)
-    if net > QUIET_NET_MAX:
+    if _left_side_high(window):
+        return True
+    win_high = max(w["h"] for w in window)
+    front = max(3, int(round(len(window) * HIGH_FRONT_FRAC)))
+    for w in window[:front]:
+        if w["h"] >= win_high * 0.995:
+            return True
+    return False
+
+
+def _net_change(window):
+    c0 = window[0]["c"]
+    if c0 <= 0:
+        return None
+    return window[-1]["c"] / c0 - 1.0
+
+
+def _quiet(window, depth=None):
+    net = _net_change(window)
+    if net is None:
+        return False
+    if abs(net) > QUIET_NET_MAX:
         return False
     lo = min(w["l"] for w in window)
     return window[-1]["c"] >= lo * 1.02
+
+
+def _higher_lows(window):
+    n = len(window)
+    if n < 6:
+        return False
+    k = max(2, n // 3)
+    early = min(w["l"] for w in window[:k])
+    late = min(w["l"] for w in window[-k:])
+    return late > early * 1.01
+
+
+def _down_weeks(window):
+    n = 0
+    for i in range(1, len(window)):
+        if window[i]["c"] < window[i - 1]["c"]:
+            n += 1
+    return n
+
+
+def _median_week_range(window):
+    xs = []
+    for w in window:
+        if w["c"] > 0:
+            xs.append((w["h"] - w["l"]) / w["c"])
+    if not xs:
+        return None
+    xs.sort()
+    return xs[len(xs) // 2]
+
+
+def _is_staircase(window):
+    """右侧高点的缓慢抬升平台：低点抬高、收盘贴上沿、周振幅收敛。"""
+    depth, hi, _lo = _depth(window)
+    if depth is None or depth < DEPTH_MIN or depth > STAIR_DEPTH_MAX:
+        return False
+    if not _quiet(window, depth):
+        return False
+    if hi <= 0 or window[-1]["c"] < hi * (1.0 - STAIR_NEAR_PCT):
+        return False
+    if not _higher_lows(window):
+        return False
+    if _down_weeks(window) < STAIR_MIN_DOWN_WEEKS:
+        return False
+    med = _median_week_range(window)
+    if med is None or med > STAIR_MEDIAN_RANGE:
+        return False
+    return True
+
+
+def _is_recovery(window, weeks=None, start=None):
+    """深跌后收回：先有一段回撤，低点在前半段，末端收成平台。"""
+    depth, hi, lo = _depth(window)
+    if depth is None or depth < DEPTH_MIN or depth > DEPTH_MAX:
+        return False
+    n = len(window)
+    if n < BASE_MIN_WEEKS:
+        return False
+    low_idx = min(range(n), key=lambda i: window[i]["l"])
+    if low_idx > int(n * 0.60):
+        return False
+    look = list(window[: max(3, low_idx + 1)])
+    if weeks is not None and start:
+        look = list(weeks[max(0, start - 6):start]) + look
+    early_hi = max(w["h"] for w in look) if look else hi
+    if early_hi <= 0 or (early_hi - lo) / early_hi < DEPTH_MIN:
+        return False
+    net = _net_change(window)
+    if net is None or net < RECOVERY_CLIMB_MIN or net > RECOVERY_NET_MAX:
+        return False
+    if hi <= 0 or window[-1]["c"] < hi * (1.0 - APPROACH_PCT):
+        return False
+    late = window[-RECOVERY_LATE_WEEKS:]
+    late_range = max(w["h"] for w in late) - min(w["l"] for w in late)
+    full = hi - lo
+    if full <= 0 or late_range > full * RECOVERY_LATE_RANGE:
+        return False
+    return window[-1]["c"] >= lo * 1.02
+
+
+def _missed_higher_lid(weeks, start, window):
+    """窗口起点落在更高上沿之后，说明真正的 lid 被切掉了。"""
+    if start < 1 or not window:
+        return False
+    prev = weeks[max(0, start - 4):start]
+    if not prev:
+        return False
+    prev_hi = max(w["h"] for w in prev)
+    win_hi = max(w["h"] for w in window)
+    return prev_hi > win_hi * 1.10
+
+
+def _later_platform_pivot(window, last_close=None):
+    """左侧冲高已过时，用近端平台高点作为当前 lid。"""
+    if len(window) < PLATFORM_WEEKS + 2:
+        return None
+    hi = max(w["h"] for w in window)
+    hi_idx = 0
+    for i, w in enumerate(window):
+        if w["h"] >= hi * 0.995:
+            hi_idx = i
+            break
+    if hi_idx > len(window) - PLATFORM_WEEKS - 1:
+        return None
+    later = window[-PLATFORM_WEEKS:]
+    plat = max(w["h"] for w in later)
+    gap = 1.0 - plat / hi
+    if gap < PLATFORM_GAP or gap > PLATFORM_GAP_MAX:
+        return None
+    after_high = window[hi_idx + 1:]
+    if not after_high:
+        return None
+    pull_low = min(w["l"] for w in after_high)
+    if (hi - pull_low) / hi < PLATFORM_PULLBACK:
+        return None
+    tested = sum(1 for w in later if w["h"] >= plat * 0.97)
+    if tested < 2:
+        return None
+    last_c = window[-1]["c"] if last_close is None else last_close
+    if last_c < plat * PLATFORM_NEAR or last_c > plat * PLATFORM_EXTEND:
+        return None
+    return plat
 
 
 def _range_of(window):
@@ -314,16 +476,29 @@ def _prior_rally(weeks, base_start):
     return {"rally_pct": pct, "leg_high": hi, "leg_low": lo}
 
 
-def _score_base(length, depth, quiet, end_ago, vbp_hit):
-    score = float(length)
+def _score_base(length, depth, quiet, end_ago, vbp_hit, last_close=None, pivot=None):
+    # 长度只作弱偏好，避免 30 周旧高盖过正在测试的近端平台
+    score = float(length) * 0.35
     if depth is not None:
         score -= abs(depth - 0.18) * 20.0
     if quiet:
         score += 4.0
     if end_ago == 0:
         score += 3.0
+    else:
+        score -= float(end_ago) * 1.5
     if vbp_hit:
         score += 2.0
+    if last_close and pivot and pivot > 0:
+        prox = last_close / pivot
+        score += max(0.0, min(prox, 1.12)) * 12.0
+        if last_close >= pivot * (1.0 - APPROACH_PCT) and last_close <= pivot * 1.08:
+            score += 6.0
+        elif last_close < pivot * 0.85:
+            score -= 4.0
+        elif last_close > pivot * 1.12:
+            # 已经远离的旧突破，不再靠贴近低 pivot 抢窗口
+            score -= 3.0
     return score
 
 
@@ -347,22 +522,39 @@ def find_base(weeks, ipo=False):
             if depth is None or depth < DEPTH_MIN or depth > DEPTH_MAX:
                 continue
             quiet = _quiet(window, depth)
-            if not quiet:
+            staircase = _is_staircase(window)
+            recovery = _is_recovery(window, weeks=weeks, start=start)
+            classic = quiet and _high_in_front_half(window)
+            if not (classic or staircase or recovery):
                 continue
-            if not _left_side_high(window):
+            if _missed_higher_lid(weeks, start, window) and not staircase:
                 continue
+            last_close = weeks[-1]["c"]
+            plat = _later_platform_pivot(window, last_close=last_close)
+            pivot = plat if plat is not None else hi
             # 突破周收盘已站上此前上沿时，不得并进底部，否则 pivot 被抬到突破高点
             if end == n - 1 and length >= 2:
                 prior_high = max(w["h"] for w in window[:-1])
-                if window[-1]["c"] > prior_high:
+                prior_plat = _later_platform_pivot(window[:-1], last_close=last_close)
+                lid = prior_plat if prior_plat is not None else prior_high
+                if window[-1]["c"] > lid:
                     continue
             after = weeks[end + 1:]
-            pivot = hi
             broke = bool(after) and any(w["c"] > pivot for w in after)
             vbp = detect_volume_before_price(weeks, start, end)
-            score = _score_base(length, depth, quiet, ago, vbp["hit"])
-            if broke:
+            score = _score_base(
+                length, depth, quiet or recovery, ago, vbp["hit"],
+                last_close=last_close, pivot=pivot)
+            if broke and ago <= 1:
                 score += 8.0
+            elif broke:
+                score += 2.0
+            if staircase:
+                score += 1.5
+            if recovery:
+                score += 1.5
+            if _prior_rally(weeks, start):
+                score += 3.0
             cand = {
                 "start": start,
                 "end": end,
@@ -372,6 +564,9 @@ def find_base(weeks, ipo=False):
                 "depth": depth,
                 "pivot": pivot,
                 "quiet": quiet,
+                "staircase": staircase,
+                "recovery": recovery,
+                "platform_pivot": plat is not None,
                 "vbp": vbp,
                 "score": score,
                 "after": after,
@@ -397,8 +592,13 @@ def _classify_tags(base, weeks, ipo, history_weeks):
         if base["weeks"] >= IPO_MIN_WEEKS:
             tags.append("ipo_base")
     rally = _prior_rally(weeks, base["start"])
-    if rally and base["weeks"] >= BASE_MIN_WEEKS and base["quiet"]:
+    if rally and base["weeks"] >= BASE_MIN_WEEKS and (
+            base["quiet"] or base.get("recovery") or base.get("staircase")):
         tags.append("second_leg_rest")
+    if base.get("staircase"):
+        tags.append("staircase")
+    if base.get("recovery"):
+        tags.append("recovery_base")
     if base["vbp"]["hit"]:
         tags.append("volume_before_price")
     return tags, contracting, dryup, rally
@@ -681,14 +881,19 @@ def load_pool_symbols(pool_path):
     items = []
     for key in ("pool", "watch"):
         for it in cfg.get(key) or []:
-            sym = (it.get("sym") or "").strip()
+            # 美股池用 sym，A 股 watch_cn.json 用 code
+            sym = (it.get("sym") or it.get("code") or "").strip()
             if not sym or sym.startswith("^"):
                 continue
-            items.append({"sym": sym, "name": it.get("name") or sym})
+            row = {"sym": sym, "name": it.get("name") or sym}
+            prefix = (it.get("prefix") or "").strip()
+            if prefix:
+                row["prefix"] = prefix
+            items.append(row)
     return items
 
 
-def fetch_bars(code, n=FETCH_N, no_cache=False, data_file=None):
+def fetch_bars(code, n=FETCH_N, no_cache=False, data_file=None, prefix=None):
     """与 battle_analyze / probe 同一条 bars_source 三级链路。"""
     import bars_source as BS
     if data_file:
@@ -711,19 +916,27 @@ def fetch_bars(code, n=FETCH_N, no_cache=False, data_file=None):
             bars = bars[-n:]
         return bars, q.get("src") or q.get("source") or "net", q.get("name") or str(code).upper()
     from probe_intraday import prefix_of
-    bars, src, _notes = BS.ash_bars(prefix_of(code), code, n=n,
+    prefix = prefix or prefix_of(code)
+    bars, src, _notes = BS.ash_bars(prefix, code, n=n,
                                     use_cache=not no_cache)
+    if not bars:
+        # 沪市 ETF 如 588xxx 会被前缀规则判成 sz，换一边再试一次
+        alt = "sh" if prefix != "sh" else "sz"
+        bars, src, _notes = BS.ash_bars(alt, code, n=n,
+                                        use_cache=not no_cache)
     return list(bars or []), src, code
 
 
 def _scan_one(it, no_cache=False, data_file=None, as_of=None):
+    prefix = None
     if isinstance(it, str):
         sym, name = it, it
     else:
         sym, name = it.get("sym"), it.get("name")
+        prefix = it.get("prefix")
     try:
         bars, src, fetched_name = fetch_bars(
-            sym, no_cache=no_cache, data_file=data_file)
+            sym, no_cache=no_cache, data_file=data_file, prefix=prefix)
     except Exception as e:  # noqa: BLE001
         return _empty("取数失败: %s" % e, {"code": sym, "name": name})
     if not bars:
@@ -763,7 +976,7 @@ def main(argv=None):
         description="周线底部与量先于价观察扫描（不发追涨单）")
     ap.add_argument("codes", nargs="*", help="美股 ticker 或 6 位 A 股代码")
     ap.add_argument("--pool", default=DEFAULT_POOL,
-                    help="默认 watch/pool_us.json")
+                    help="默认 watch/pool_us.json；A 股可用 watch/watch_cn.json")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
     ap.add_argument("--data", help="本地快照 JSON（含 bars）")
     ap.add_argument("--no-cache", action="store_true")
