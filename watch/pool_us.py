@@ -25,6 +25,7 @@
   python pool_us.py --save          # 复盘 + 存档 reports/us_YYYY-MM-DD.md
   python pool_us.py --json          # 只输出 JSON
   python pool_us.py SNDK MU         # 临时指定代码
+  python pool_us.py --weekly-base   # 复盘后附加周线底部/量先于价观察名单
 """
 import argparse
 import concurrent.futures as cf
@@ -645,6 +646,18 @@ def render(cfg, rows, watch_rows, senti, idx, manual, src_stat=None, snap_info=N
     return "\n".join(L)
 
 
+def _weekly_base_scan(items, no_cache=False):
+    """周线底部观察名单。只追加过滤结果，不改日线 T0 / 突破判定。"""
+    from gates.weekly_base import scan_symbols
+    scan_items = []
+    for it in items:
+        sym = (it.get("sym") or "").strip()
+        if not sym or str(sym).startswith("^"):
+            continue
+        scan_items.append({"sym": sym, "name": it.get("name") or sym})
+    return scan_symbols(scan_items, no_cache=no_cache)
+
+
 # ─────────────────────────── 主流程 ───────────────────────────
 def main():
     global SNAP_DIRS, USE_SNAP, USE_CACHE
@@ -656,6 +669,8 @@ def main():
                     help="本地快照目录（可多次；默认 data/tdx、data/）")
     ap.add_argument("--no-snap", action="store_true", help="忽略本地快照")
     ap.add_argument("--no-cache", action="store_true", help="禁用磁盘缓存")
+    ap.add_argument("--weekly-base", action="store_true",
+                    help="附加周线底部/量先于价观察名单（不改日线 T0/突破结论）")
     a = ap.parse_args()
 
     if a.snap_dir:
@@ -743,10 +758,16 @@ def main():
     for i, q in zip(index_cfg, market_quotes[len(sentiment_cfg):]):
         idx.append({**i, "px": q["px"] if q else None, "chg": q["chg"] if q else None})
 
+    weekly_payload = None
+    if a.weekly_base:
+        weekly_payload = _weekly_base_scan(pool + watch, no_cache=a.no_cache)
+
     if a.json:
-        print(json.dumps({"rows": rows, "watch": watch_rows,
-                          "sentiment": senti, "indices": idx},
-                         ensure_ascii=False, indent=2))
+        payload = {"rows": rows, "watch": watch_rows,
+                   "sentiment": senti, "indices": idx}
+        if weekly_payload is not None:
+            payload["weekly_base"] = weekly_payload
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
     day = (next((r["date"] for r in rows + watch_rows if r.get("date")), None)
@@ -755,17 +776,26 @@ def main():
     txt = render(cfg, rows, watch_rows, senti, idx, cfg.get("manual", []),
                  src_stat=stat, snap_info=dict(_SNAP_INFO))
     print(txt)
+    if weekly_payload is not None:
+        from gates.weekly_base import render_scan
+        print()
+        print(render_scan(weekly_payload), end="")
 
     if a.save:
         os.makedirs(REPORTS, exist_ok=True)
         p = os.path.join(REPORTS, f"us_{day}.md")
         with open(p, "w", encoding="utf-8") as f:
             f.write(txt + "\n")
+            if weekly_payload is not None:
+                from gates.weekly_base import render_scan
+                f.write("\n" + render_scan(weekly_payload))
         pj = os.path.join(REPORTS, f"us_{day}.json")
+        saved = {"rows": rows, "watch": watch_rows,
+                 "sentiment": senti, "indices": idx}
+        if weekly_payload is not None:
+            saved["weekly_base"] = weekly_payload
         with open(pj, "w", encoding="utf-8") as f:
-            json.dump({"rows": rows, "watch": watch_rows,
-                       "sentiment": senti, "indices": idx},
-                      f, ensure_ascii=False, indent=2)
+            json.dump(saved, f, ensure_ascii=False, indent=2)
         print(f"\n[saved] {p}")
         print(f"[saved] {pj}")
 
