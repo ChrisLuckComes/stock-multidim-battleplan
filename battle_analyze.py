@@ -683,7 +683,67 @@ def limit_touch_rate(bars, limit_px, horizon=1):
     return {"px": round(limit_px, 2), "pct": round(hits / n * 100, 1), "n": n, "horizon": horizon}
 
 
-def pick_recommend(rows, z, us=False, bars=None, no_chase=False):
+def dip_backtest_of(bars, dips=None, mode="p1p2", fail_loss=1.0):
+    """主引擎→低吸回测桥接（gates/dip_buy.py）。
+
+    无前视（前一日双均线趋势决定当日是否允许低吸）；挂单 O×(1−d%)；
+    买入到收盘亏损 >fail_loss% 算失败，其余算成功。
+    fail-closed：bars 不足 / 取数失败 / 上升趋势样本为 0 ⇒ ok=False，不改任何推荐档。
+    """
+    if not bars or len(bars) < 35:
+        return {"ok": False, "reason": "bars 不足，低吸回测不可用"}
+    try:
+        from gates import dip_buy
+    except ImportError:
+        try:
+            import dip_buy
+        except ImportError:
+            return {"ok": False, "reason": "dip_buy 模块不可用"}
+    try:
+        return dip_buy.backtest_dip(bars, mode=mode,
+                                    dips=dips or dip_buy.DEFAULT_DIPS,
+                                    fail_loss=fail_loss)
+    except Exception as e:                      # noqa: BLE001
+        return {"ok": False, "reason": "低吸回测失败：%s" % e}
+
+
+def attach_dip_bt(rows, bt, last_c):
+    """给每个买入档附上升趋势回测证据（按相对基准收盘折价匹配，容差 0.15%）。
+
+    挂在 odds 每一行上 ⇒ 无论首屏主推取 odds_top 还是 odds_recommend，
+    都能显示回测成交率/成功率/均值/最差，不再出现「无回测数据的推荐价」。
+    """
+    if not (bt and bt.get("ok") and last_c):
+        return 0
+    by_dip = {x["dip_pct"]: x for x in bt["table"]}
+    n = 0
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        e = r.get("entry")
+        if not isinstance(e, (int, float)) or not (0 < e < last_c):
+            continue
+        d = round((last_c - e) / last_c * 100.0, 1)
+        ev = by_dip.get(d)
+        if ev is None and by_dip:
+            near = min(by_dip.values(), key=lambda x: abs(x["dip_pct"] - d))
+            if abs(near["dip_pct"] - d) <= 0.15:
+                ev = near
+        if ev and ev.get("win_rate") is not None:
+            r["dip_bt"] = {
+                "dip_pct": ev["dip_pct"], "dip_from_close": d,
+                "fill_rate": ev["fill_rate"], "win_rate": ev["win_rate"],
+                "avg_ret": ev["avg_ret"], "worst_ret": ev["worst_ret"],
+                "filled": ev["filled"], "trend_days": bt["trend_days"],
+                "from": bt["from"], "to": bt["to"],
+                "mode": bt["mode"], "fail_loss": bt["fail_loss"],
+                "basis": "当日开盘价×(1−折价)；按次日平开近似",
+            }
+            n += 1
+    return n
+
+
+def pick_recommend(rows, z, us=False, bars=None, no_chase=False, dip_bt=None):
     """推荐档。A 股、美股分开。
 
     A 股当日买入不能卖，仍在可预挂的回踩档里取「达成率×赔率」联合最高的一条。
@@ -701,7 +761,7 @@ def pick_recommend(rows, z, us=False, bars=None, no_chase=False):
         r = _pick_recommend_meteor(rows, z, bars=bars)
         if r is not None:
             return r
-    return _pick_recommend_cn(rows, z, bars=bars, no_chase=no_chase)
+    return _pick_recommend_cn(rows, z, bars=bars, no_chase=no_chase, dip_bt=dip_bt)
 
 
 def _attain_rate(r, bars):
@@ -795,7 +855,7 @@ def _tactical_pool(rows, struct_stop):
     return out
 
 
-def _pick_recommend_cn(rows, z, bars=None, no_chase=False):
+def _pick_recommend_cn(rows, z, bars=None, no_chase=False, dip_bt=None):
     """A 股：可预挂、不追高、不破位、风险够，里面「达成率×赔率」联合最高的一条。
 
     ★ 2026-10-11 改（用户定）：最佳推荐档 = 达成率 × 赔率 联合排序，不只看赔率最高。
@@ -818,6 +878,20 @@ def _pick_recommend_cn(rows, z, bars=None, no_chase=False):
     exec_stop = exec_stop_of(z, bars)  # ★ 往下加缓冲的执行止损
     breakout_zone = z.get("mode") in (
         "platform_break", "w_bottom_break", "flag_tl_break", "downtrend_tl_break")
+    # ★ 2026-12-25 老罗定：推荐买入档位必须带上升趋势回测成功率（gates/dip_buy.py）。
+    #   一次算全档表，按「相对基准收盘折价」匹配各候选档；回测不可用则完全回退原打分。
+    last_c = bars[-1]["c"] if bars else None
+    bt = dip_bt if (dip_bt and dip_bt.get("ok")) else None
+    if bt is None and bars and last_c:
+        cand_dips = sorted(set(
+            round((last_c - r["entry"]) / last_c * 100.0, 1)
+            for r in rows
+            if r.get("entry") is not None and 0 < r["entry"] < last_c))
+        if cand_dips:
+            bt = dip_backtest_of(bars, dips=cand_dips)
+            if not bt.get("ok"):
+                bt = None
+    attach_dip_bt(rows, bt, last_c)
 
     def _feas(pool):
         out = []
@@ -865,7 +939,14 @@ def _pick_recommend_cn(rows, z, bars=None, no_chase=False):
         for r in out:
             ar, src = _attain_rate(r, bars)
             r1 = r["r1"] if r["r1"] is not None else 0
-            scored.append((round(r1 * ar, 3), ar, src, r))
+            # 回测成功率因子：ar=成交率、win_rate=成交后到收盘不亏超1%的概率，
+            # 二者相乘 = 单日可执行概率；没有回测证据时 wf=1.0（完全回退旧口径）。
+            wf = 1.0
+            ev = r.get("dip_bt")
+            if ev and ev.get("win_rate") is not None:
+                wf = ev["win_rate"] / 100.0
+                src = "%s + 回测成功率%.1f%%" % (src, ev["win_rate"])
+            scored.append((round(r1 * ar * wf, 3), ar, src, r))
         scored.sort(key=lambda x: -x[0])
         return scored
 
@@ -1782,7 +1863,33 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
     #   只关向上档、保留回踩档 —— 用单一「延伸」判会把这种误伤成无推荐档。
     _no_chase = ("延伸" in str((plan or {}).get("verdict") or "")
                  and (plan or {}).get("recommend") is False)
-    rec = pick_recommend(odds, z, bars=bars, us=is_us, no_chase=_no_chase)
+    # ★ 2026-12-25：主引擎买入档位接入 gates/dip_buy.py 上升趋势回测
+    #   （前一日双均线趋势无前视；挂 O×(1−d%)；买入到收盘亏>1%算失败）。
+    #   只对 A 股算；dips 覆盖默认档 + 候选档折价 + 分批档 1.5/2.0。
+    dip_bt, dip_plan = None, None
+    if not is_us:
+        _lc = bars[-1]["c"] if bars else None
+        _cd = sorted(set(
+            round((_lc - r["entry"]) / _lc * 100.0, 1)
+            for r in odds if r.get("entry") is not None and 0 < r["entry"] < _lc
+        )) if _lc else []
+        try:
+            from gates import dip_buy as _dip_buy
+            _dd = sorted(set(list(_dip_buy.DEFAULT_DIPS) + _cd + [1.5, 2.0]))
+        except ImportError:
+            _dd = sorted(set([1.5, 2.0] + _cd))
+        dip_bt = dip_backtest_of(bars, dips=_dd)
+        attach_dip_bt(odds, dip_bt, _lc)
+        if dip_bt and dip_bt.get("ok"):
+            try:
+                from gates import dip_buy as _dip_buy
+                dip_plan = _dip_buy.split_plan(
+                    open_px=None, dips=(1.5, 2.0), weights=(0.5, 0.5),
+                    bt=dip_bt, stop=z.get("struct_stop"))
+            except ImportError:
+                pass
+    rec = pick_recommend(odds, z, bars=bars, us=is_us, no_chase=_no_chase,
+                         dip_bt=dip_bt)
     # ★ 深度 review P0 修（2026-11-05）：向上突破跟单档（与向下回踩档并列）。
     # ★ 2026-12-17（老罗拍板）：美股也产出 rec_up —— 旧版 `is_us` 硬关成 None，
     #   致 LSCC 12-14「不回踩怎么办」只在 notes 文本里、没进决策字段而踏空 +10.9%。
@@ -2123,6 +2230,8 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
         "odds": odds,
         "odds_primary": odds_primary,
         "odds_recommend": rec,
+        "dip_backtest": dip_bt,
+        "dip_plan": dip_plan,
         "rec_up": rec_up,
         "odds_top": odds[0] if odds else None,
         "intraday": intra,
@@ -2749,6 +2858,20 @@ def summarize(r):
         L.append(" ★ 推荐（可执行且赔率最高）：%s 买 %s / %s 止损 %s → 风险 %s（%s×ATR）R→t1=%s"
                  % (rec["entry_name"], rec["entry"], rec["stop_name"], rec["stop"],
                     rec["risk"], rec["risk_atr"], rec["r1"]))
+        _dbt = rec.get("dip_bt")
+        if _dbt:
+            L.append("   回测证据（%s→%s 上升趋势日%d，亏>%.1f%%为失败）：折价%.1f%% ⇒ 成交率%s%% / "
+                     "成功率%s%% / 均值%s%% / 最差%s%%（%s）"
+                     % (_dbt["from"], _dbt["to"], _dbt["trend_days"], _dbt["fail_loss"],
+                        _dbt["dip_from_close"] or 0, _dbt["fill_rate"], _dbt["win_rate"],
+                        _dbt["avg_ret"], _dbt["worst_ret"], _dbt["basis"]))
+        _dp = r.get("dip_plan")
+        if _dp and _dp.get("ok"):
+            L.append("   回测分批低吸（次日开盘价×(1−折价)）：" +
+                     "；".join("−%.1f%% 买%s%%（成交%s%%/成功率%s%%）"
+                              % (t["dip_pct"], round(t["weight"] * 100),
+                                 t["hist_fill_rate"], t["hist_win_rate"])
+                              for t in _dp["tranches"]))
     if r["intraday"]:
         d = r["intraday"]
         L.append("")

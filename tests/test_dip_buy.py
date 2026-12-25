@@ -1,0 +1,203 @@
+# -*- coding: utf-8 -*-
+"""gates/dip_buy.py 单测：临界价递推 / 开盘下探 / 挂单带 / 上升趋势回测 / fail-closed。"""
+import sys
+import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from gates.dip_buy import (critical_close, forecast, percentile, wick_stats,
+                           entry_bands, open_dip_bands, backtest_dip, pick_dip,
+                           trend_ok, build, backtest_for_entry, split_plan)
+
+
+def _bars(closes, extra_wick=0.0):
+    out = []
+    for i, c in enumerate(closes):
+        prev = closes[i - 1] if i else c
+        o = prev
+        h = max(o, c) * 1.01
+        l = min(o, c) * (1 - extra_wick)
+        out.append({"d": "2026-01-%02d" % (i % 28 + 1), "o": o, "h": h, "l": l,
+                    "c": c, "v": 1000})
+    return out
+
+
+def test_percentile_edges():
+    assert percentile([], .5) is None
+    assert percentile([7.0], .9) == 7.0
+    assert percentile([1.0, 3.0], .5) == 2.0
+    assert percentile([1.0, 2.0, 3.0, 4.0], .75) == 3.25
+
+
+def test_critical_close_identity():
+    # 收盘恰好等于 MA5 ⇒ C = 前4日收盘均值
+    closes = [10.0, 11.0, 12.0, 13.0]
+    assert critical_close(closes, 5) == 11.5
+    assert critical_close([1.0, 2.0], 5) is None
+    c = critical_close(closes, 5)
+    assert sum(closes + [c]) / 5 == c
+
+
+def test_forecast_critical_path_and_flat_scenario():
+    closes = [10.0 + i * 0.1 for i in range(40)]
+    r = forecast(closes, days=3, ma_n=5, scenarios={"横盘": [closes[-1]] * 3},
+                 last_date="2026-12-25")
+    assert r["ok"]
+    path = r["critical_path"]
+    assert len(path) == 3
+    assert path[0]["critical"] == round(sum(closes[-4:]) / 4, 3)
+    seq = list(closes)
+    for row in path:
+        c = row["critical"]
+        assert abs(sum(seq[-4:] + [c]) / 5 - c) < 1e-2
+        seq.append(c)
+    assert all(row["date"] > "2026-12-25" for row in path)
+    flat = r["scenarios"]["横盘"]
+    assert len(flat) == 3
+    assert flat[-1]["ma"] > flat[0]["ma"]
+
+
+def test_forecast_drops_bad_scenario():
+    closes = [10.0] * 40
+    r = forecast(closes, days=2, ma_n=5, scenarios={"坏": [1.0]})
+    assert r["ok"] and r["scenarios"] == {}
+
+
+def test_wick_stats_and_entry_bands():
+    closes = [20.0] * 40
+    bars = _bars(closes, extra_wick=0.02)
+    wk = wick_stats(bars, window=30, ma_n=5)
+    assert wk["ok"]
+    assert wk["close_to_low"]["p50"] > 0
+    assert wk["close_to_low"]["p90"] >= wk["close_to_low"]["p50"]
+    b = entry_bands(28.442, wk)
+    assert b["ok"]
+    assert b["p50"] >= b["p75"] >= b["p90"]
+    assert b["p90"] == round(28.442 * (1 - wk["ma_break_recover"]["p90"] / 100.0), 3)
+
+
+def test_ma_break_recover_only_counts_intraday_break():
+    bars = []
+    for i in range(40):
+        c = 10.0
+        l = 9.0 if i == 39 else 10.0
+        bars.append({"d": "d%d" % i, "o": 10.0, "h": 10.1, "l": l, "c": c, "v": 100})
+    wk = wick_stats(bars, window=30, ma_n=5)
+    assert wk["ma_break_recover"]["n"] == 1
+    assert wk["ma_break_recover"]["p50"] == 10.0
+
+
+def test_open_to_low_and_open_dip_bands():
+    import datetime
+    start = datetime.date(2026, 10, 1)
+    bars = []
+    for i in range(40):
+        o = 10.0
+        l = 9.5 if i == 39 else 9.9
+        bars.append({"d": (start + datetime.timedelta(days=i)).isoformat(),
+                     "o": o, "h": 10.1, "l": l, "c": 10.0, "v": 100})
+    wk = wick_stats(bars, window=30, ma_n=5)
+    assert wk["open_to_low"]["p50"] == 1.0
+    assert wk["open_to_low"]["max"] == 5.0
+    assert wk["low_vs_prev_close"]["max"] == -1.0
+    b = open_dip_bands(20.0, wk)
+    assert b["ok"] and b["p50"] == 19.8 and b["p90"] == 19.8
+    assert b["fill_rate_p50"] == 50.0 and b["fill_rate_p75"] == 25.0
+    assert b["fill_rate_p90"] == 10.0
+    assert build("600801", bars, open_px=20.0)["open_dip_bands"]["p50"] == 19.8
+
+
+def _uptrend_bars(last_o, last_l, last_c):
+    """构造 80 根缓升趋势（收盘>MA50且MA50上行），最后一根指定 O/L/C。"""
+    import datetime
+    start = datetime.date(2026, 8, 1)
+    bars = []
+    for i in range(80):
+        c = 10.0 + 0.03 * i
+        o = c - 0.01
+        bars.append({"d": (start + datetime.timedelta(days=i)).isoformat(),
+                     "o": o, "h": c + 0.02, "l": o - 0.03, "c": c, "v": 1000})
+    bars[-1].update({"o": last_o, "l": last_l, "c": last_c,
+                     "h": max(last_o, last_c) + 0.02})
+    return bars
+
+
+def test_backtest_dip_fail_loss_boundary():
+    # O=10, L=9.80 ⇒ d=2% 挂 9.80 必成交；C=9.702 ⇒ 恰好 -1.0% ⇒ 成功
+    bars = _uptrend_bars(10.0, 9.80, 9.702)
+    bt = backtest_dip(bars, mode="ma50", dips=(2.0, 3.0), fail_loss=1.0,
+                      start_idx=len(bars) - 1)
+    assert bt["ok"]
+    r2 = [r for r in bt["table"] if r["dip_pct"] == 2.0][0]
+    r3 = [r for r in bt["table"] if r["dip_pct"] == 3.0][0]
+    assert r2["filled"] == 1 and r2["wins"] == 1 and r2["losses"] == 0
+    assert r3["filled"] == 0 and r3["win_rate"] is None
+
+    # C=9.70 ⇒ 买入 9.80 到收盘 -1.02% ⇒ 失败
+    bars2 = _uptrend_bars(10.0, 9.80, 9.70)
+    bt2 = backtest_dip(bars2, mode="ma50", dips=(2.0,), fail_loss=1.0,
+                       start_idx=len(bars2) - 1)
+    r2b = bt2["table"][0]
+    assert r2b["filled"] == 1 and r2b["wins"] == 0 and r2b["losses"] == 1
+
+
+def test_backtest_dip_no_lookahead_and_pick_dip():
+    bars = _uptrend_bars(10.0, 9.80, 10.10)
+    # 趋势判定用前一日 bars[:idx]，不含当日
+    assert trend_ok(bars, len(bars) - 1, "ma50") is True
+    bt = backtest_dip(bars, mode="ma50", dips=(1.0, 2.0, 3.0), start_idx=len(bars) - 1)
+    assert bt["ok"] and bt["use_prev_trend"] is True
+    pk = pick_dip(bt)
+    assert pk is not None and pk["win_rate"] == 100.0
+    assert pick_dip({"ok": False}) is None
+    synth = {"ok": True, "table": [
+        {"dip_pct": 1.0, "fill_rate": 40.0, "win_rate": 60.0, "avg_ret": 0.1},
+        {"dip_pct": 2.0, "fill_rate": 25.0, "win_rate": 88.0, "avg_ret": 0.8},
+        {"dip_pct": 3.0, "fill_rate": 5.0, "win_rate": 100.0, "avg_ret": 1.5},
+    ]}
+    assert pick_dip(synth, min_fill=15.0, min_win=80.0)["dip_pct"] == 2.0
+
+
+def test_build_includes_backtest_and_live():
+    bars = _uptrend_bars(10.0, 9.80, 10.10)
+    res = build("600801", bars, trend="ma50", dips=(2.0,), open_px=10.0,
+                start_idx=len(bars) - 1)
+    assert res["ok"] and res["backtest"]["ok"]
+    assert res["live"]["buy"] == 9.8
+
+
+def test_build_fail_closed():
+    assert build("600801", [], days=4, ma_n=5)["ok"] is False
+    assert build("600801", _bars([10.0] * 10), days=4, ma_n=5)["ok"] is False
+
+
+def test_backtest_for_entry_and_split_plan():
+    bars = _uptrend_bars(10.0, 9.80, 9.702)
+    # 主引擎推荐档 9.80，昨收 9.702 ⇒ 但 9.80 > 昨收 ⇒ 非低吸档
+    assert backtest_for_entry(bars, 9.80, last_close=9.702, mode="ma50")["ok"] is False
+    # 低吸档 9.80 相对昨收 10.0 ⇒ 折价 2.0%，成交且恰好 -1% ⇒ 成功
+    bars[-1]["c"] = 10.0
+    ev = backtest_for_entry(bars, 9.80, last_close=10.0, mode="ma50",
+                            start_idx=len(bars) - 1)
+    assert ev["ok"] and ev["dip_from_close"] == 2.0
+    assert ev["filled"] == 1 and ev["win_rate"] == 100.0
+    assert ev["fail_loss"] == 1.0 and ev["trend_days"] == 1
+
+    bt = backtest_dip(bars, mode="ma50", dips=(1.5, 2.0), start_idx=len(bars) - 1)
+    sp = split_plan(open_px=10.0, dips=(1.5, 2.0), weights=(0.5, 0.5), bt=bt,
+                    stop=9.5)
+    assert sp["ok"] and sp["stop"] == 9.5
+    assert [t["buy"] for t in sp["tranches"]] == [9.85, 9.8]
+    assert [t["weight"] for t in sp["tranches"]] == [0.5, 0.5]
+    # 最后一根 O=10/L=9.80 ⇒ −1.5% 挂 9.85 与 −2% 挂 9.80 均成交
+    assert sp["tranches"][0]["hist_fill_rate"] == 100.0
+    assert sp["tranches"][1]["hist_win_rate"] == 100.0
+    # 无 open_px 时只给规则与回测，不臆造价格
+    sp2 = split_plan(dips=(1.5, 2.0), weights=(0.5, 0.5), bt=bt)
+    assert sp2["ok"] and all(t["buy"] is None for t in sp2["tranches"])
+    # 权重非法 / 成功率门槛不过 ⇒ fail-closed
+    assert split_plan(10.0, dips=(1.5, 2.0), weights=(0.5, 0.3))["ok"] is False
+    weak_bt = {"ok": True, "table": [
+        {"dip_pct": 1.5, "fill_rate": 40.0, "win_rate": 60.0},
+        {"dip_pct": 2.0, "fill_rate": 30.0, "win_rate": 85.0}]}
+    assert split_plan(10.0, dips=(1.5, 2.0), weights=(0.5, 0.5), bt=weak_bt,
+                      min_win=80.0)["ok"] is False

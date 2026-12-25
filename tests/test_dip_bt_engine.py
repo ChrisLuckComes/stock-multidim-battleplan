@@ -1,0 +1,124 @@
+# -*- coding: utf-8 -*-
+"""主引擎买入档位接入 gates/dip_buy.py 回测证据（2026-12-25 老罗定）。"""
+import datetime
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import battle_analyze as BA
+import report_render as RR
+
+
+def _uptrend_bars(n=80):
+    start = datetime.date(2026, 8, 1)
+    bars = []
+    for i in range(n):
+        c = 10.0 + 0.03 * i
+        o = c - 0.01
+        bars.append({"d": (start + datetime.timedelta(days=i)).isoformat(),
+                     "o": o, "h": c + 0.02, "l": o - 0.03, "c": c, "v": 1000})
+    return bars
+
+
+def _row(entry, r1, name="回踩档"):
+    return {"entry": entry, "entry_name": name, "need_pct": -2.0,
+            "stop": 9.0, "stop_name": "结构止损", "risk": 1.0,
+            "risk_atr": 0.6, "risk_pct": 5.0, "r1": r1, "r2": None,
+            "prehang": True, "warn": [], "weak": False}
+
+
+def test_dip_backtest_of_fail_closed():
+    assert BA.dip_backtest_of([])["ok"] is False
+    assert BA.dip_backtest_of([{"d": "x", "o": 1, "h": 1, "l": 1, "c": 1}])["ok"] is False
+    # 平缓上行样本下 ma50 口径可用（bars 足够）
+    bt = BA.dip_backtest_of(_uptrend_bars(), dips=(1.5, 2.0), mode="ma50")
+    assert bt["ok"] and bt["fail_loss"] == 1.0
+    assert bt["use_prev_trend"] is True
+    assert len(bt["table"]) == 2
+
+
+def test_pick_recommend_attaches_dip_bt_and_uses_win_rate():
+    bars = _uptrend_bars()
+    # 让历史存在 4% 下探，使 limit_touch_rate 非零（否则两档 ar 都为 0，无法验证成功率因子）
+    for b in bars[30:-1]:
+        b["l"] = b["o"] * 0.96
+    bars[-1]["c"] = 12.4
+    last_c = bars[-1]["c"]
+    # 构造两档相对昨收的折价：2.0% 与 3.0%
+    deep = _row(round(last_c * 0.97, 2), 3.0, "深档")
+    shallow = _row(round(last_c * 0.98, 2), 2.4, "浅档")
+    z = {"struct_stop": 9.0, "hard_stop": 9.0, "primary_lo": 10.5,
+         "primary_hi": 12.8, "mode": "line_pullback"}
+    bt = {"ok": True, "mode": "ma50", "fail_loss": 1.0, "trend_days": 40,
+          "from": "2026-08-01", "to": "2026-12-25", "table": [
+              {"dip_pct": 2.0, "fill_rate": 40.0, "win_rate": 95.0,
+               "avg_ret": 0.8, "worst_ret": -0.5, "filled": 16},
+              {"dip_pct": 3.0, "fill_rate": 20.0, "win_rate": 50.0,
+               "avg_ret": 0.2, "worst_ret": -5.0, "filled": 8},
+          ]}
+    rec = BA.pick_recommend([deep, shallow], z, bars=bars, dip_bt=bt)
+    assert rec is not None
+    assert rec["entry"] == shallow["entry"]
+    assert rec["dip_bt"]["win_rate"] == 95.0
+    assert "回测成功率95.0%" in rec["attain_src"]
+    assert rec["dip_bt"]["basis"].startswith("当日开盘价")
+
+
+def test_attach_dip_bt_covers_all_buy_rows():
+    bt = {"ok": True, "mode": "p1p2", "fail_loss": 1.0, "trend_days": 40,
+          "from": "2026-08-01", "to": "2026-12-25", "table": [
+              {"dip_pct": 1.5, "fill_rate": 44.0, "win_rate": 82.6,
+               "avg_ret": 0.58, "worst_ret": -6.69, "filled": 109},
+              {"dip_pct": 2.0, "fill_rate": 32.4, "win_rate": 83.8,
+               "avg_ret": 0.62, "worst_ret": -6.21, "filled": 80}]}
+    rows = [_row(29.31 * 0.985, 1.2, "−1.5%档"),
+            _row(29.31 * 0.980, 1.5, "−2.0%档"),
+            _row(30.0, 2.0, "向上档")]
+    assert BA.attach_dip_bt(rows, bt, 29.31) == 2
+    assert rows[0]["dip_bt"]["win_rate"] == 82.6
+    assert rows[1]["dip_bt"]["win_rate"] == 83.8
+    assert "dip_bt" not in rows[2]
+
+
+def test_pick_recommend_backward_compatible_without_bars():
+    z = {"struct_stop": 9.0, "primary_hi": 12.8}
+    deep = _row(10.0, 2.5, "深档")
+    inside = _row(11.0, 1.8, "浅档")
+    rec = BA.pick_recommend([deep, inside], z, bars=None)
+    assert rec is not None and "dip_bt" not in rec
+
+
+def test_report_render_shows_dip_backtest_only_when_present():
+    a = {"meta": {"market": "CN", "account": 50000},
+         "plan": {"buy_zone": {}},
+         "odds": [], "odds_primary": [],
+         "odds_recommend": {"entry": 28.62, "entry_name": "MA5(滚动)",
+                            "stop": 27.88, "stop_name": "结构止损",
+                            "risk": 0.74, "risk_atr": 0.64, "risk_pct": 2.58,
+                            "r1": 1.59, "r2": None, "need_pct": -2.37,
+                            "qty": 1200, "amount": 34344,
+                            "dip_bt": {"dip_pct": 2.4, "dip_from_close": 2.4,
+                                       "fill_rate": 20.6, "win_rate": 78.4,
+                                       "avg_ret": 0.67, "worst_ret": -5.83}},
+         "dip_plan": {"ok": True, "basis": "次日开盘价 O × (1 − dip%)",
+                      "tranches": [{"dip_pct": 1.5, "weight": 0.5,
+                                    "hist_fill_rate": 44.1, "hist_win_rate": 82.6,
+                                    "avg_ret": 0.58, "worst_ret": -6.69},
+                                   {"dip_pct": 2.0, "weight": 0.5,
+                                    "hist_fill_rate": 32.4, "hist_win_rate": 83.8,
+                                    "avg_ret": 0.62, "worst_ret": -6.21}],
+                      "bt_meta": {"from": "2024-03-25", "to": "2026-12-25",
+                                  "trend_days": 247, "fail_loss": 1.0}}}
+    _title, html, note = RR.build_best(a, {})
+    assert "回测成功率" in html and "78.4" in html
+    assert "回测分批低吸计划" in note
+    assert "2024-03-25" in note and "82.6" in note and "83.8" in note
+    assert "次日开盘价" in note
+    # 旧 analysis 无回测字段 ⇒ 不报错、不出现回测行
+    old = dict(a)
+    old["odds_recommend"] = {k: v for k, v in a["odds_recommend"].items()
+                             if k != "dip_bt"}
+    old["dip_plan"] = None
+    _t2, h2, n2 = RR.build_best(old, {})
+    assert "回测成功率" not in h2 and "回测分批低吸计划" not in n2
