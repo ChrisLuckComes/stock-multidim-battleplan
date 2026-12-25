@@ -683,7 +683,7 @@ def limit_touch_rate(bars, limit_px, horizon=1):
     return {"px": round(limit_px, 2), "pct": round(hits / n * 100, 1), "n": n, "horizon": horizon}
 
 
-def dip_backtest_of(bars, dips=None, mode="p1p2", fail_loss=1.0):
+def dip_backtest_of(bars, dips=None, mode="p1p2", fail_loss=1.0, us=False):
     """主引擎→低吸回测桥接（gates/dip_buy.py）。
 
     无前视（前一日双均线趋势决定当日是否允许低吸）；挂单 O×(1−d%)；
@@ -702,16 +702,17 @@ def dip_backtest_of(bars, dips=None, mode="p1p2", fail_loss=1.0):
     try:
         return dip_buy.backtest_dip(bars, mode=mode,
                                     dips=dips or dip_buy.DEFAULT_DIPS,
-                                    fail_loss=fail_loss)
+                                    fail_loss=fail_loss, us=us)
     except Exception as e:                      # noqa: BLE001
         return {"ok": False, "reason": "低吸回测失败：%s" % e}
 
 
-def attach_dip_bt(rows, bt, last_c):
+def attach_dip_bt(rows, bt, last_c, us=False):
     """给每个买入档附上升趋势回测证据（按相对基准收盘折价匹配，容差 0.15%）。
 
     挂在 odds 每一行上 ⇒ 无论首屏主推取 odds_top 还是 odds_recommend，
     都能显示回测成交率/成功率/均值/最差，不再出现「无回测数据的推荐价」。
+    us=True ⇒ 美股 24h 口径：实盘夜盘/盘前/盘中/盘后触及即成交，回测分母仅常规盘日线。
     """
     if not (bt and bt.get("ok") and last_c):
         return 0
@@ -737,7 +738,9 @@ def attach_dip_bt(rows, bt, last_c):
                 "filled": ev["filled"], "trend_days": bt["trend_days"],
                 "from": bt["from"], "to": bt["to"],
                 "mode": bt["mode"], "fail_loss": bt["fail_loss"],
-                "basis": "当日开盘价×(1−折价)；按次日平开近似",
+                "basis": ("24h可执行(夜盘/盘前/盘中/盘后触及即成交)；回测按常规盘日线开盘价×(1−折价)、"
+                          "次日平开近似" if us else "当日开盘价×(1−折价)；按次日平开近似"),
+                "extended_hours": bool(us),
             }
             n += 1
     return n
@@ -756,7 +759,7 @@ def pick_recommend(rows, z, us=False, bars=None, no_chase=False, dip_bt=None):
       专用档不合格（赔率不够 / 取不到）才回落到通用选档，其他模式行为不变。
     """
     if us:
-        return _pick_recommend_us(rows, z, bars=bars)
+        return _pick_recommend_us(rows, z, bars=bars, dip_bt=dip_bt)
     if (z or {}).get("anchor") == "meteor_pit":
         r = _pick_recommend_meteor(rows, z, bars=bars)
         if r is not None:
@@ -1120,11 +1123,17 @@ def _pick_recommend_meteor(rows, z, bars=None):
     return best
 
 
-def _pick_recommend_us(rows, z, bars=None):
+def _pick_recommend_us(rows, z, bars=None, dip_bt=None):
     """美股：追涨档 R≥1.5 就做。没有合格的追涨档，才退回 R≥1.5 的回踩。
 
     ★ 2026-09-27 修：同 CN，优先在「止损 = 引擎结构止损」的口径里挑。
+    ★ 2026-12-25（老罗拍板 A +「盘前夜盘也算」）：回踩档接入 dip_buy 上升趋势回测，
+      按 r1 × 达成率 × 回测成功率联合排序；回测不可用 ⇒ wf=1.0 完全回退原口径。
+      美股 24h 可执行（夜盘/盘前/盘中/盘后触及即成交），不受常规盘 09:30 开盘锚限制。
     """
+    last_c = bars[-1]["c"] if bars else None
+    bt = dip_bt if (dip_bt and dip_bt.get("ok")) else None
+    attach_dip_bt(rows, bt, last_c, us=True)
     struct_stop = z.get("struct_stop")
     zone_lo = z.get("primary_lo")
     breakout_zone = z.get("mode") in (
@@ -1169,8 +1178,14 @@ def _pick_recommend_us(rows, z, bars=None):
             return chase[0]
         if pull:
             for r in pull:
-                ar, _ = _attain_rate(r, bars)
-                r["_score"] = round((r.get("r1") or 0) * ar, 3)
+                ar, src = _attain_rate(r, bars)
+                wf = 1.0
+                ev = r.get("dip_bt")
+                if ev and ev.get("win_rate") is not None:
+                    wf = ev["win_rate"] / 100.0
+                    src = "%s + 回测成功率%.1f%%" % (src, ev["win_rate"])
+                    r["attain_src"] = src
+                r["_score"] = round((r.get("r1") or 0) * ar * wf, 3)
             pull.sort(key=lambda r: -r.get("_score", 0))
             return pull[0]
     return None
@@ -1865,29 +1880,30 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
                  and (plan or {}).get("recommend") is False)
     # ★ 2026-12-25：主引擎买入档位接入 gates/dip_buy.py 上升趋势回测
     #   （前一日双均线趋势无前视；挂 O×(1−d%)；买入到收盘亏>1%算失败）。
-    #   只对 A 股算；dips 覆盖默认档 + 候选档折价 + 分批档 1.5/2.0。
+    #   ★ 老罗拍板 A +「盘前夜盘也算」：美股同样放开，且 24h 任意时段触及即成交；
+    #     回测分母仍只用常规盘日线（历史无多年24×5分钟），盘前夜盘更低价属实盘额外便宜。
+    #   dips 覆盖默认档 + 候选档折价 + 分批档 1.5/2.0。
     dip_bt, dip_plan = None, None
-    if not is_us:
-        _lc = bars[-1]["c"] if bars else None
-        _cd = sorted(set(
-            round((_lc - r["entry"]) / _lc * 100.0, 1)
-            for r in odds if r.get("entry") is not None and 0 < r["entry"] < _lc
-        )) if _lc else []
+    _lc = bars[-1]["c"] if bars else None
+    _cd = sorted(set(
+        round((_lc - r["entry"]) / _lc * 100.0, 1)
+        for r in odds if r.get("entry") is not None and 0 < r["entry"] < _lc
+    )) if _lc else []
+    try:
+        from gates import dip_buy as _dip_buy
+        _dd = sorted(set(list(_dip_buy.DEFAULT_DIPS) + _cd + [1.5, 2.0]))
+    except ImportError:
+        _dd = sorted(set([1.5, 2.0] + _cd))
+    dip_bt = dip_backtest_of(bars, dips=_dd, us=is_us)
+    attach_dip_bt(odds, dip_bt, _lc, us=is_us)
+    if dip_bt and dip_bt.get("ok"):
         try:
             from gates import dip_buy as _dip_buy
-            _dd = sorted(set(list(_dip_buy.DEFAULT_DIPS) + _cd + [1.5, 2.0]))
+            dip_plan = _dip_buy.split_plan(
+                open_px=None, dips=(1.5, 2.0), weights=(0.5, 0.5),
+                bt=dip_bt, stop=z.get("struct_stop"), us=is_us)
         except ImportError:
-            _dd = sorted(set([1.5, 2.0] + _cd))
-        dip_bt = dip_backtest_of(bars, dips=_dd)
-        attach_dip_bt(odds, dip_bt, _lc)
-        if dip_bt and dip_bt.get("ok"):
-            try:
-                from gates import dip_buy as _dip_buy
-                dip_plan = _dip_buy.split_plan(
-                    open_px=None, dips=(1.5, 2.0), weights=(0.5, 0.5),
-                    bt=dip_bt, stop=z.get("struct_stop"))
-            except ImportError:
-                pass
+            pass
     rec = pick_recommend(odds, z, bars=bars, us=is_us, no_chase=_no_chase,
                          dip_bt=dip_bt)
     # ★ 深度 review P0 修（2026-11-05）：向上突破跟单档（与向下回踩档并列）。
@@ -2844,9 +2860,11 @@ def summarize(r):
         _last = 0
     _dn = [o for o in r["odds"] if o.get("entry") is not None and o["entry"] < _last]
     _up = [o for o in r["odds"] if o.get("entry") is not None and o["entry"] > _last]
-    L.append("   【向下 / 回踩档】买点在现价下方 ⇒ 可隔夜预挂限价")
-    L.extend(_odds_rows(_dn, 6))
     _dump_mak = str((r.get("meta") or {}).get("market") or "CN").upper()
+    L.append("   【向下 / 回踩档】买点在现价下方 ⇒ 可隔夜预挂限价"
+             + ("（美股 24h 任意时段触及即成交，盘前/夜盘更低价优先捡）"
+                if _dump_mak == "US" else ""))
+    L.extend(_odds_rows(_dn, 6))
     if _up:
         _up_how = ("美股可 buy-stop 隔夜预挂" if _dump_mak == "US"
                    else "A股无 buy-stop，只能盯盘手动打")
@@ -2867,7 +2885,9 @@ def summarize(r):
                         _dbt["avg_ret"], _dbt["worst_ret"], _dbt["basis"]))
         _dp = r.get("dip_plan")
         if _dp and _dp.get("ok"):
-            L.append("   回测分批低吸（次日开盘价×(1−折价)）：" +
+            _dp_lbl = ("24h任意时段触及即成交·基准次日开盘价×(1−折价)" if _dp.get("extended_hours")
+                       else "次日开盘价×(1−折价)")
+            L.append("   回测分批低吸（%s）：" % _dp_lbl +
                      "；".join("−%.1f%% 买%s%%（成交%s%%/成功率%s%%）"
                               % (t["dip_pct"], round(t["weight"] * 100),
                                  t["hist_fill_rate"], t["hist_win_rate"])

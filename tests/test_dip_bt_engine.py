@@ -122,3 +122,67 @@ def test_report_render_shows_dip_backtest_only_when_present():
     old["dip_plan"] = None
     _t2, h2, n2 = RR.build_best(old, {})
     assert "回测成功率" not in h2 and "回测分批低吸计划" not in n2
+
+
+def test_us_pick_recommend_uses_dip_bt_with_24h_basis():
+    """★ 2026-12-25 老罗拍板 A +「盘前夜盘也算」：美股回踩档同接回测成功率。"""
+    bars = _uptrend_bars()
+    for b in bars[30:-1]:
+        b["l"] = b["o"] * 0.96
+    bars[-1]["c"] = 12.4
+    last_c = bars[-1]["c"]
+    deep = _row(round(last_c * 0.97, 2), 3.0, "深档")
+    shallow = _row(round(last_c * 0.98, 2), 2.4, "浅档")
+    z = {"struct_stop": 9.0, "hard_stop": 9.0, "primary_lo": 10.5,
+         "primary_hi": 12.8, "mode": "line_pullback"}
+    bt = {"ok": True, "mode": "ma50", "fail_loss": 1.0, "trend_days": 40,
+          "from": "2026-08-01", "to": "2026-12-25", "table": [
+              {"dip_pct": 2.0, "fill_rate": 40.0, "win_rate": 95.0,
+               "avg_ret": 0.8, "worst_ret": -0.5, "filled": 16},
+              {"dip_pct": 3.0, "fill_rate": 20.0, "win_rate": 50.0,
+               "avg_ret": 0.2, "worst_ret": -5.0, "filled": 8},
+          ]}
+    rec = BA.pick_recommend([deep, shallow], z, us=True, bars=bars, dip_bt=bt)
+    assert rec is not None and rec["entry"] == shallow["entry"]
+    assert rec["dip_bt"]["win_rate"] == 95.0
+    assert rec["dip_bt"]["extended_hours"] is True
+    assert "24h" in rec["dip_bt"]["basis"]
+    assert "回测成功率95.0%" in rec["attain_src"]
+
+
+def test_dip_backtest_of_us_session_basis():
+    bt = BA.dip_backtest_of(_uptrend_bars(), dips=(1.5, 2.0),
+                            mode="ma50", us=True)
+    assert bt["ok"] and "24h" in bt["session_basis"]
+    assert "盘前夜盘" in bt["session_basis"]
+
+
+def test_report_render_us_shows_dip_plan_24h():
+    a = {"meta": {"market": "US", "account": 50000},
+         "wyckoff": {"stage": "markup", "metrics": {"ok": True}, "computable": True},
+         "plan": {"buy_zone": {}},
+         "odds": [], "odds_primary": [],
+         "odds_recommend": {"entry": 180.0, "entry_name": "回踩档",
+                            "stop": 170.3, "stop_name": "结构止损",
+                            "risk": 9.7, "risk_atr": 0.6, "risk_pct": 5.1,
+                            "r1": 1.8, "r2": None, "need_pct": -2.0,
+                            "qty": 8, "amount": 1440,
+                            "dip_bt": {"dip_pct": 2.0, "dip_from_close": 2.0,
+                                       "fill_rate": 32.4, "win_rate": 73.7,
+                                       "avg_ret": 0.71, "worst_ret": -4.2,
+                                       "extended_hours": True}},
+         "dip_plan": {"ok": True, "extended_hours": True,
+                      "basis": "24h 任意时段触及即成交",
+                      "tranches": [{"dip_pct": 1.5, "weight": 0.5,
+                                    "hist_fill_rate": 44.1, "hist_win_rate": 74.0,
+                                    "avg_ret": 0.65, "worst_ret": -4.8},
+                                   {"dip_pct": 2.0, "weight": 0.5,
+                                    "hist_fill_rate": 32.4, "hist_win_rate": 73.7,
+                                    "avg_ret": 0.71, "worst_ret": -4.2}],
+                      "bt_meta": {"from": "2024-03-25", "to": "2026-12-25",
+                                  "trend_days": 200, "fail_loss": 1.0}}}
+    _title, html, note = RR.build_best(a, {})
+    assert "回测成功率" in html and "73.7" in html
+    assert "回测分批低吸计划" in note
+    assert "24h 可执行" in note and "盘前夜盘" in note
+    assert "均值+0.71%" in html and "最差-4.20%" in html

@@ -6,7 +6,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from gates.dip_buy import (critical_close, forecast, percentile, wick_stats,
                            entry_bands, open_dip_bands, backtest_dip, pick_dip,
-                           trend_ok, build, backtest_for_entry, split_plan)
+                           trend_ok, build, backtest_for_entry, split_plan,
+                           best_extended_buy)
 
 
 def _bars(closes, extra_wick=0.0):
@@ -201,3 +202,36 @@ def test_backtest_for_entry_and_split_plan():
         {"dip_pct": 2.0, "fill_rate": 30.0, "win_rate": 85.0}]}
     assert split_plan(10.0, dips=(1.5, 2.0), weights=(0.5, 0.5), bt=weak_bt,
                       min_win=80.0)["ok"] is False
+
+
+def test_best_extended_buy_24h_cheapest_and_fail_closed():
+    # 盘前最低价低于挂单价 ⇒ 按盘前更低价捡
+    r = best_extended_buy(180.0, {"premarket": 177.5, "regular": 181.0})
+    assert r["ok"] and r["filled"] is True
+    assert r["buy_px"] == 177.5 and r["session"] == "premarket"
+    assert r["saved_pct"] == 1.39
+    # 夜盘更便宜 ⇒ 夜盘优先
+    r2 = best_extended_buy(180.0, {"overnight": 175.2, "premarket": 178.0,
+                                   "regular": 181.0})
+    assert r2["session"] == "overnight" and r2["buy_px"] == 175.2
+    # 常规盘跳空低开
+    r3 = best_extended_buy(180.0, regular_open=176.8)
+    assert r3["session"] == "regular" and r3["buy_px"] == 176.8
+    # 观测最低价均高于挂单价 ⇒ 未成交，不臆造其它时段
+    r4 = best_extended_buy(180.0, {"premarket": 181.0, "regular": 182.0})
+    assert r4["ok"] and r4["filled"] is False and r4["buy_px"] is None
+    assert best_extended_buy(None)["ok"] is False
+
+
+def test_us_split_plan_and_backtest_session_basis():
+    bars = _uptrend_bars(10.0, 9.80, 9.702)
+    bars[-1]["c"] = 10.0
+    bt = backtest_dip(bars, mode="ma50", dips=(1.5, 2.0), us=True,
+                      start_idx=len(bars) - 1)
+    assert bt["ok"] and "24h" in bt["session_basis"]
+    assert "盘前夜盘" in bt["session_basis"]
+    sp = split_plan(open_px=10.0, dips=(1.5, 2.0), weights=(0.5, 0.5),
+                    bt=bt, us=True)
+    assert sp["ok"] and sp["extended_hours"] is True
+    assert "24h" in sp["basis"] and "盘前夜盘" in sp["basis"]
+    assert "session_basis" in sp["bt_meta"]

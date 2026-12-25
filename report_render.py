@@ -414,11 +414,11 @@ def build_best(a, n):
         # 不接管时会自相矛盾 —— 标题写人工选的档（37.65），KPI 却是引擎推的
         # 薄止损档（38.49 / 700 股），同一张卡片里两个买价。
         kpis = [tuple(x) for x in n["best_rows"]]
-    elif not is_us and rec.get("dip_bt"):
+    elif rec.get("dip_bt"):
         # ★ 2026-12-25：推荐买入档位带上升趋势回测证据（gates/dip_buy.py）
         _dbt = rec["dip_bt"]
         kpis.append(("回测成功率",
-                     "<b>%s%%</b>（成交%s%% / 均值%s%% / 最差%s%%）"
+                     "<b>%s%%</b>（成交%s%% / 均值%s / 最差%s）"
                      % (num(_dbt.get("win_rate")), num(_dbt.get("fill_rate")),
                         pct_plain(_dbt.get("avg_ret")), pct_plain(_dbt.get("worst_ret")))))
     if n.get("best_kpi_extra"):
@@ -449,6 +449,11 @@ def build_best(a, n):
         if is_us:
             parts.append("美股可当日离场。追涨档自己的 R≥1.5 就推荐，"
                          "不因为下面还有 R 更大的回踩而改去等。")
+            if rec.get("dip_bt"):
+                parts.append("回踩档按 <b>赔率 × 历史触达率 × 上升趋势回测成功率</b> 联合排序；"
+                             "美股 <b>24h 可执行</b>（夜盘/盘前/盘中/盘后触及即成交，"
+                             "盘前夜盘更低价优先捡），回测分母仅常规盘日线、"
+                             "买入到收盘亏&gt;1%% 算失败（按次日平开近似）。")
         elif rec.get("dip_bt"):
             parts.append("本档在「可预挂 + 不追高 + 不贴止损 + 风险≥0.25×ATR」约束下，"
                          "按 <b>赔率 × 历史触达率 × 上升趋势回测成功率</b> 联合排序第一；"
@@ -475,23 +480,28 @@ def dip_plan_sentence(a):
     """回测分批低吸计划（老罗默认 −1.5% 买一半、−2% 稳住再买一半）。
 
     独立于 odds_recommend：即使引擎判 wait / 无主推档，等回踩的低吸档仍要可见。
+    ★ 2026-12-25 美股同样放开（老罗拍板 A +「盘前夜盘也算」）：
+      美股 24h 任意时段触及即成交，盘前夜盘更低价优先捡；
+      回测分母仅常规盘日线，不虚增盘前夜盘胜率。
     """
-    if (a.get("meta") or {}).get("market", "CN").upper() == "US":
-        return ""
     dp = a.get("dip_plan")
     if not (dp and dp.get("ok")):
         return ""
+    is_us = (a.get("meta") or {}).get("market", "CN").upper() == "US"
     bm = dp.get("bt_meta") or {}
     seg = "；".join(
-        "开盘−%.1f%% 买%s（回测成交%s%% / 成功率%s%% / 均值%s%% / 最差%s%%）"
+        "开盘−%.1f%% 买%s（回测成交%s%% / 成功率%s%% / 均值%s / 最差%s）"
         % (t["dip_pct"], num((t.get("weight") or 0) * 100, 0) + "%",
            num(t.get("hist_fill_rate")), num(t.get("hist_win_rate")),
            pct_plain(t.get("avg_ret")), pct_plain(t.get("worst_ret")))
         for t in dp.get("tranches") or [])
-    return ("★ 回测分批低吸计划（%s→%s，上升趋势日 %s，亏&gt;1%%为失败）：%s。"
-            "基准＝<b>次日开盘价×(1−折价)</b>，非昨收、非MA5；实操以当日开盘价计算。"
+    tail = ("美股 <b>24h 可执行</b>：夜盘/盘前/盘中/盘后触及即成交，盘前夜盘更低价优先捡；"
+            "回测分母仅常规盘日线（历史无多年24×5分钟），不虚增胜率。"
+            if is_us else
+            "基准＝<b>次日开盘价×(1−折价)</b>，非昨收、非MA5；实操以当日开盘价计算。")
+    return ("★ 回测分批低吸计划（%s→%s，上升趋势日 %s，亏&gt;1%%为失败）：%s。%s"
             % (bm.get("from", "—"), bm.get("to", "—"),
-               num(bm.get("trend_days"), 0), seg))
+               num(bm.get("trend_days"), 0), seg, tail))
 
 
 def build_mode_rows(a):

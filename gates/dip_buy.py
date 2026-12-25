@@ -194,10 +194,15 @@ def trend_ok(bars, idx, mode="p1p2"):
 
 
 def backtest_dip(bars, mode="p1p2", dips=DEFAULT_DIPS, fail_loss=1.0,
-                 use_prev_trend=True, start_idx=None):
+                 use_prev_trend=True, start_idx=None, us=False):
     """上升趋势低吸回测。
     规则：前一日趋势为上升趋势 ⇒ 当日挂 O×(1-d/100)；若 L≤buy 视为成交，
     收盘 C 相对 buy 的收益 < -fail_loss 算失败，其余算成功。
+
+    ⚑ 美股 24h 口径（老罗 2026-12-25 拍板 A +「盘前夜盘也算」）：
+      历史多年 24×5 分钟不可得 ⇒ 回测分母仍只用常规盘日线 O/L/C（不臆造盘前夜盘胜率）；
+      实盘执行按 24h 任意时段（夜盘 20:00–03:59 / 盘前 04:00–09:30 / 常规盘 / 盘后）
+      触及挂单价即成交，盘前夜盘出现更低价则优先捡，见 best_extended_buy。
     """
     if not bars or len(bars) < MIN_BARS + 5:
         return {"ok": False, "reason": "bars 不足"}
@@ -252,6 +257,9 @@ def backtest_dip(bars, mode="p1p2", dips=DEFAULT_DIPS, fail_loss=1.0,
         })
     return {"ok": True, "mode": mode, "fail_loss": fail_loss,
             "use_prev_trend": use_prev_trend,
+            "session_basis": (
+                "24h可执行（夜盘/盘前/盘中/盘后触及即成交）；回测分母仅常规盘日线O×(1−d%)→C，"
+                "盘前夜盘更低价属额外便宜、不虚增胜率" if us else "A股常规盘日线O×(1−d%)→C"),
             "from": bars[start]["d"], "to": bars[-1]["d"],
             "trend_days": trend_days, "total_days": len(bars) - start,
             "trend_open_dip": {"p50": round(percentile(trend_dip_vals, .50), 2),
@@ -293,11 +301,12 @@ def backtest_for_entry(bars, entry, last_close=None, mode="p1p2",
 
 
 def split_plan(open_px=None, dips=(1.5, 2.0), weights=(0.5, 0.5), bt=None,
-               stop=None, min_win=None):
+               stop=None, min_win=None, us=False):
     """分批低吸计划（老罗 2026-12-25 定：「−1.5% 买一半，−2% 稳住再买一半」）。
 
     每档价 = 次日开盘价 O × (1 − dip%)；open_px=None 时只给比例与回测证据，
     不臆造价格。bt 为 backtest_dip 结果，按 dip_pct 精确匹配（容差 0.01）。
+    us=True ⇒ 美股 24h 可执行：夜盘/盘前/盘中/盘后任一触及即成交，盘前夜盘更低价优先捡。
     """
     if len(dips) != len(weights) or abs(sum(weights) - 1.0) > 1e-6:
         return {"ok": False, "reason": "dips/weights 长度不等或权重之和不为 1"}
@@ -326,13 +335,57 @@ def split_plan(open_px=None, dips=(1.5, 2.0), weights=(0.5, 0.5), bt=None,
         if bad:
             return {"ok": False, "reason": "以下档历史成功率 <%.1f%%: %s" %
                     (min_win, bad), "tranches": tranches}
-    return {"ok": True, "basis": "次日开盘价 O × (1 − dip%)（非昨收、非MA5）",
+    return {"ok": True,
+            "basis": ("24h 任意时段（夜盘/盘前/盘中/盘后）触及即成交；基准＝次日开盘价 O × (1 − dip%)，"
+                      "盘前夜盘更低价优先捡；回测分母仅常规盘日线" if us else
+                      "次日开盘价 O × (1 − dip%)（非昨收、非MA5）"),
+            "extended_hours": bool(us),
             "open": open_px, "stop": stop,
             "tranches": tranches,
             "bt_ok": ok_bt,
             "bt_meta": ({"mode": bt["mode"], "from": bt["from"], "to": bt["to"],
                          "trend_days": bt["trend_days"],
-                         "fail_loss": bt["fail_loss"]} if ok_bt else None)}
+                         "fail_loss": bt["fail_loss"],
+                         "session_basis": bt.get("session_basis")} if ok_bt else None)}
+
+
+EXTENDED_SESSIONS = ("overnight", "premarket", "regular", "afterhours")
+SESSION_LABELS = {"overnight": "夜盘(20:00–03:59 ET)",
+                  "premarket": "盘前(04:00–09:30 ET)",
+                  "regular": "常规盘(09:30–16:00 ET)",
+                  "afterhours": "盘后(16:00–20:00 ET)"}
+
+
+def best_extended_buy(limit_px, session_lows=None, regular_open=None):
+    """美股 24h 低吸执行价（老罗 2026-12-25：「盘前夜盘也算，能捡便宜为什么不捡」）。
+
+    美股 24h 可成交 ⇒ 低吸挂单不限常规盘 09:30 开盘价；夜盘/盘前/常规盘/盘后
+    任一时段触及挂单价即成交，出现更低价就按更低价捡（限价上界 = min(挂单价, 观测低价)）。
+    session_lows 只放**真实观测**到的时段最低价，缺的时段不臆造；未观测到 ≤ 挂单价
+    的价格时 filled=False，不假设成交。
+    """
+    if not isinstance(limit_px, (int, float)) or limit_px <= 0:
+        return {"ok": False, "reason": "无有效挂单价"}
+    lows = {k: float(v) for k, v in (session_lows or {}).items()
+            if k in EXTENDED_SESSIONS and isinstance(v, (int, float)) and v > 0}
+    if isinstance(regular_open, (int, float)) and regular_open > 0:
+        lows.setdefault("regular", float(regular_open))
+    hits = {k: v for k, v in lows.items() if v <= limit_px}
+    if not hits:
+        return {"ok": True, "filled": False, "limit_px": round(limit_px, 4),
+                "buy_px": None, "session": None, "session_label": None,
+                "observed": {k: round(v, 4) for k, v in lows.items()},
+                "note": "已观测时段最低价均高于挂单价 ⇒ 未成交（未观测时段不作假设）"}
+    sess = min(hits, key=lambda k: hits[k])
+    px = hits[sess]
+    return {"ok": True, "filled": True, "limit_px": round(limit_px, 4),
+            "buy_px": round(px, 4), "session": sess,
+            "session_label": SESSION_LABELS.get(sess, sess),
+            "saved_pct": round((limit_px - px) / limit_px * 100.0, 2),
+            "observed": {k: round(v, 4) for k, v in lows.items()},
+            "note": "24h 任意时段触及即成交；%s 观测低价 %.3f ≤ 挂单价 %.3f，"
+                    "优先按更低价捡（限价上界取两者较低）"
+                    % (SESSION_LABELS.get(sess, sess), px, limit_px)}
 
 
 def pick_dip(bt, min_fill=15.0, min_win=80.0):
@@ -354,7 +407,7 @@ def pick_dip(bt, min_fill=15.0, min_win=80.0):
 
 def build(code, bars, days=4, ma_n=5, window=60, last_date=None, scenarios=None,
           open_px=None, trend="p1p2", dips=DEFAULT_DIPS, fail_loss=1.0,
-          start_idx=None):
+          start_idx=None, us=False):
     """总入口：bars=[{d,o,h,l,c,v}] 旧→新。"""
     if not bars or len(bars) < max(ma_n, MIN_BARS):
         return {"ok": False, "code": code, "reason": "bars 不足或取数失败"}
@@ -368,7 +421,7 @@ def build(code, bars, days=4, ma_n=5, window=60, last_date=None, scenarios=None,
             bands[row["date"]] = entry_bands(row["critical"], wk)
     obands = open_dip_bands(open_px, wk) if open_px else None
     bt = backtest_dip(bars, mode=trend, dips=dips, fail_loss=fail_loss,
-                      start_idx=start_idx)
+                      start_idx=start_idx, us=us)
     pick = pick_dip(bt)
     live = None
     if open_px and pick:
@@ -392,6 +445,8 @@ def render(res):
         print("\n[1] 上升趋势回测（%s；%s→%s；趋势日 %d/%d；判定=买入到收盘亏损>%.1f%%为失败）" %
               (bt["mode"], bt["from"], bt["to"], bt["trend_days"], bt["total_days"],
                bt["fail_loss"]))
+        if bt.get("session_basis"):
+            print("  时段口径：%s" % bt["session_basis"])
         print("  趋势日开盘下探分位：P50 %.2f%% / P75 %.2f%% / P90 %.2f%%（全样本 %.2f/%.2f/%.2f）" %
               (bt["trend_open_dip"]["p50"], bt["trend_open_dip"]["p75"],
                bt["trend_open_dip"]["p90"], bt["all_open_dip"]["p50"],
@@ -458,6 +513,8 @@ def main():
                     help="给定当日开盘价以输出可执行低吸挂单价")
     ap.add_argument("--bars", type=int, default=700, help="取数根数，默认700")
     ap.add_argument("--data", help="本地日线 JSON（含 bars 键）")
+    ap.add_argument("--us", action="store_true",
+                    help="美股 24h 可执行口径（夜盘/盘前/盘中/盘后触及即成交，回测分母仅常规盘日线）")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
     dips = [float(x) for x in a.dips.split(",") if x.strip()]
@@ -475,7 +532,7 @@ def main():
             bars = fetch_stock_bars(code, n=a.bars)
         res = build(code, bars, days=a.days, ma_n=a.ma, window=a.window,
                     open_px=a.open_px, trend=a.trend, dips=dips,
-                    fail_loss=a.fail_loss)
+                    fail_loss=a.fail_loss, us=a.us)
         all_out.append(res)
     if a.json:
         print(json.dumps(all_out if len(all_out) > 1 else all_out[0],
