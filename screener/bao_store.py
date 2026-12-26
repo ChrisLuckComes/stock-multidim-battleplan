@@ -181,6 +181,25 @@ def _today_bj():
     ).strftime("%Y-%m-%d")
 
 
+def _latest_trade_day(day=None):
+    """最近一个工作日（周六/周日回退到周五）—— 刷新与合成目标日的**唯一默认**。
+
+    ⚑ 2026-12-26 修（周末刷新把周五分钟线错标成周六）：
+      `_today_bj()` 是**日历日**；周六/周日直接跑刷新时 target=周末，
+      合成层取到「周五分钟线」却贴上 target（周六）的日期入库，
+      与 12-20 周日污染 3099 行同源。⇒ 默认目标日一律走本函数。
+      只回退周末；法定节假日由「源端无当日 bar」+ 占位守卫 + 扫描 fail-closed 兜住。
+    """
+    d = day or _today_bj()
+    if isinstance(d, str):
+        d = datetime.date.fromisoformat(d)
+    elif isinstance(d, datetime.datetime):
+        d = d.date()
+    while d.weekday() >= 5:
+        d -= datetime.timedelta(days=1)
+    return d.isoformat()
+
+
 # ────────────────────────────── SQLite ──────────────────────────────
 def connect(path=DB_PATH):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -524,7 +543,7 @@ def synth_today_bar_txday(code, target=None, db_bars=None):
 
     db_bars: 库内该票近期 bars（旧→新，v 为「股」）—— 供成交量单位**对拍**用。
     """
-    target = target or _today_bj()
+    target = target or _latest_trade_day()
     rows = _tx_day_rows(code)
     if not rows:
         return None
@@ -557,7 +576,7 @@ def _synth_today_bar_raw(code, target=None, ref_v=None, ref_max_v=None, db_bars=
     target: 目标交易日（默认今日）。传「宽基末根」可覆盖周末/节假日（新浪末根即最近交易日）。
     db_bars: 库内近期 bars —— 供第三级的成交量单位**对拍**（见 synth_today_bar_txday）。
     """
-    target = target or _today_bj()
+    target = target or _latest_trade_day()
     # ① 优先新浪日K（可出网；官方日K，比分钟线合成更准）
     try:
         from fetch import fetch_ashare as _fa
@@ -577,8 +596,10 @@ def _synth_today_bar_raw(code, target=None, ref_v=None, ref_max_v=None, db_bars=
                         "h": last["h"], "l": last["l"], "v": float(last["v"])}
     except Exception:  # noqa: BLE001
         pass  # 新浪不可达 → 落到腾讯分钟线兜底
-    # ② 兜底：腾讯分钟线合成（只有「今天」的分钟线；target 非今日则无解）
-    if target == _today_bj():
+    # ② 兜底：腾讯分钟线合成（只有最近交易日的分钟线；target 非该日则无解）
+    #    ⚑ 2026-12-26：分钟线只到「最近交易日」，故 target 用 _latest_trade_day 比对，
+    #      且日期标 **target**（周末时 = 周五），绝不用 _today_bj() 贴成周六。
+    if target == _latest_trade_day():
         mk, digits = ash_market.split_code(code)
         tcode = mk + digits
         url = "https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=%s" % tcode
@@ -604,7 +625,7 @@ def _synth_today_bar_raw(code, target=None, ref_v=None, ref_max_v=None, db_bars=
                     lo = min(r[1] for r in rows)
                     cum = rows[-1][2]  # 累计量（单位因票而异 → 自适应换算）
                     v = _resolve_intraday_volume(cum, ref_v=ref_v, ref_max_v=ref_max_v)
-                    return {"d": _today_bj(), "o": o, "c": c, "h": hi, "l": lo, "v": v}
+                    return {"d": target, "o": o, "c": c, "h": hi, "l": lo, "v": v}
         except Exception:  # noqa: BLE001
             pass  # 分钟线不可达 → 落到第三级
     # ③ 第三级兜底：腾讯日K（qfq，全局限速；成交量单位与库内对拍）
@@ -663,7 +684,7 @@ def synth_today_bar_tencent(code, target=None, ref_v=None, ref_max_v=None, db_ba
 
 def append_today_bar_if_missing(conn, code, bars, target=None):
     """若 bars 末根早于 target，用单拉源补齐该 bar 落库（只写一根，不动历史）。"""
-    target = target or _today_bj()
+    target = target or _latest_trade_day()
     if not bars or bars[-1]["d"] >= target:
         return
     tb = synth_today_bar_tencent(code, target=target,
@@ -727,9 +748,17 @@ def _sina_hq_vol(codes, timeout=15):
                 sym = head[len("var hq_str_"):]
                 if sym:
                     out[sym] = v
-                    # 裸 6 位 key 兼容（仅当该裸码未被更精确的带前缀 key 占用）
-                    bare = sym[-6:]
-                    out.setdefault(bare, v)
+    # ⚑ 2026-12-26 再修裸 key 撞号：`sh000001`(上证指数) 与 `sz000001`(平安银行)
+    #   后 6 位相同 ⇒ 原 `setdefault("000001")` 让先到的上证指数占住裸 key，
+    #   复核层 `real.get("000001")` 直接命中错量。⇒ 裸 key 只在该 6 位**唯一**
+    #   对应一个带前缀符号时才写；有歧义一律不写。
+    bare_count = {}
+    for sym in out:
+        bare_count[sym[-6:]] = bare_count.get(sym[-6:], 0) + 1
+    for sym, v in list(out.items()):
+        bare = sym[-6:]
+        if bare_count.get(bare) == 1 and bare not in out:
+            out[bare] = v
     return out
 
 
@@ -745,11 +774,23 @@ def verify_today_volume(conn, target=None, codes=None, verbose=True, tol=0.02):
       任一处判错都会**静默**污染 RVOL 与「放量突破」判定 —— 而这直接决定买不买。
       ⇒ 补齐之后再回**交易所口径**核对一遍，偏差 >tol 就用新浪值覆盖，并报出只数。
 
-    ⚠ 只在 target == 今日时有效（新浪 hq 只给最新交易日）；历史日不动，避免误伤复权口径。
+    ⚠ 只在 target == 最近交易日时有效（新浪 hq 只给最新交易日）；历史日不动，避免误伤复权口径。
+    ⚑⚑ 2026-12-26 修：
+      ① **只复核个股（6 位数字裸码）**，跳过宽基指数（sh000001 等）：
+         新浪 hq 的**指数成交量是「手」**、个股是「股」，混在一起复核会把
+         8 个指数当日量统一缩小 100 倍（上证指数 3.78 亿手照写成 378 万股量级）。
+      ② 裸码先按 split_code 映射带前缀（000001 → sz000001），不再回落到裸 key
+         （此前 `real.get("000001")` 命中上证指数占住的裸 key ⇒ 平安银行被写错量）。
     """
-    target = target or _today_bj()
-    if target != _today_bj():
-        return {"checked": 0, "fixed": 0, "note": "target 非今日，跳过量纲复核"}
+    target = target or _latest_trade_day()
+    if target != _latest_trade_day():
+        return {"checked": 0, "fixed": 0,
+                "note": "target 非最近交易日，跳过量纲复核"}
+
+    def _is_stock(c):
+        c = str(c)
+        return len(c) == 6 and c.isdigit()
+
     if codes is None:
         rows = conn.execute("SELECT code, v FROM bars WHERE d=?", (target,)).fetchall()
     else:
@@ -758,7 +799,7 @@ def verify_today_volume(conn, target=None, codes=None, verbose=True, tol=0.02):
             r = conn.execute("SELECT v FROM bars WHERE code=? AND d=?", (c, target)).fetchone()
             if r and r[0]:
                 rows.append((c, r[0]))
-    cur = {str(c): float(v) for c, v in rows if v}
+    cur = {str(c): float(v) for c, v in rows if v and _is_stock(c)}
     if not cur:
         return {"checked": 0, "fixed": 0}
     real = _sina_hq_vol(list(cur))
@@ -766,13 +807,15 @@ def verify_today_volume(conn, target=None, codes=None, verbose=True, tol=0.02):
     for c, v in cur.items():
         # ⚑ 2026-10-30 修撞号：优先按「带前缀」精确匹配，其次才用裸 6 位。
         #   否则 sh000001(上证指数) 的量会串给 000001(平安银行)。
-        r = real.get(c)
+        # ⚑ 2026-12-26：裸码**先映射带前缀**（000001→sz000001）再查，避免直接命中裸 key。
+        try:
+            mk, digits = ash_market.split_code(str(c))
+            sym = mk + digits
+        except Exception:  # noqa: BLE001
+            sym = None
+        r = real.get(sym) if sym else None
         if (r is None or r <= 0) and len(str(c)) == 6:
-            try:
-                mk, digits = ash_market.split_code(str(c))
-                r = real.get(mk + digits)
-            except Exception:  # noqa: BLE001
-                r = None
+            r = real.get(str(c))
         if not r or r <= 0:
             continue
         if abs(v - r) / r > tol:
@@ -807,7 +850,7 @@ def ensure_today_bars(conn, target=None, codes=None, workers=6, verbose=True,
          fail-closed 陈旧闸会把这批票拦下，不会用陈旧数据出信号。
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    target = target or _today_bj()
+    target = target or _latest_trade_day()
     if codes is None:
         todo = [r[0] for r in conn.execute(
             "SELECT code FROM bars GROUP BY code HAVING MAX(d) < ?", (target,)).fetchall()]
@@ -928,7 +971,7 @@ def ensure_today_bars(conn, target=None, codes=None, workers=6, verbose=True,
                       % (filled - before, len(failed)), flush=True)
 
     # 仍成片失败：仅「补今日 bar（收盘会话）」才值得等限流窗口；盘中补历史日等也白等。
-    if len(failed) > FILL_BURST_MIN and target == _today_bj():
+    if len(failed) > FILL_BURST_MIN and target == _latest_trade_day():
         if verbose:
             print("  补齐失败 %d 只，等 %d 秒后只重试这批（仅收盘会话补今日 bar 走此路）"
                   % (len(failed), min(FILL_BURST_WAIT, 30)), flush=True)
@@ -983,7 +1026,7 @@ def _finalize_today_bars(conn, result, verbose=True):
     会补，且只覆盖「本次刷新过的 code」；baostock / mp 路径**从不补** ⇒
     库里停在 T-1，扫描便拿 T-1 数据判出「今日信号」（爱博医疗 W底误判的根因之一）。
     """
-    fill = ensure_today_bars(conn, target=_today_bj(), verbose=verbose)
+    fill = ensure_today_bars(conn, target=_latest_trade_day(), verbose=verbose)
     if isinstance(result, dict):
         result["today_bar"] = fill
     return result
@@ -1283,7 +1326,7 @@ def refresh_bars(conn, codes=None, full=False, limit=None, start=DEFAULT_START,
     codes = [it for it in codes if not is_st(it[1] if isinstance(it, tuple) else "")]
     if limit:
         codes = codes[:int(limit)]
-    end = _today_bj()
+    end = _latest_trade_day()
     t0 = time.time()
     workers = max(1, int(workers or 1))
     source0 = source
@@ -1601,7 +1644,7 @@ def _refresh_bars_akshare(conn, codes, full=False, start=DEFAULT_START, end=None
     ak = _ak_store()
     if ak is None:
         raise RuntimeError("akshare 适配模块不可用（screener/ak_store.py 缺失）")
-    end = end or _today_bj()
+    end = end or _latest_trade_day()
     t0 = time.time()
     nw = max(1, int(workers or 1))
     plan = []          # [(code, fetch_start, need_full)]
@@ -1721,7 +1764,7 @@ def _refresh_bars_tencent(conn, codes, full=False, start=DEFAULT_START, end=None
         （抓除权漂移）+ 分钟线合成「今日 1 根」补缺，不重拉全历史。
     前者把全市场刷新从 ~8min 降到 ~2min（仅增量），且仍不被单源卡死。
     """
-    end = end or _today_bj()
+    end = end or _latest_trade_day()
     today = end
     light_codes, full_codes = [], []
     for item in codes:
@@ -1779,7 +1822,7 @@ def _refresh_bars_tencent_full(conn, codes, start=DEFAULT_START, end=None,
     每只全窗口拉取（start→end），整票覆盖写；不足 MIN_BARS 跳过（停牌/次新）。
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    end = end or _today_bj()
+    end = end or _latest_trade_day()
     t0 = time.time()
     nw = max(1, int(workers or 1))
     ok = skip = 0
@@ -1847,7 +1890,7 @@ def _refresh_bars_tencent_light(conn, codes, start=DEFAULT_START, end=None,
     轻量模式写死今日−45 天，导致指定日期补数无效。
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    end = end or _today_bj()
+    end = end or _latest_trade_day()
     today = end
     if start and start != DEFAULT_START:
         tail_start = start

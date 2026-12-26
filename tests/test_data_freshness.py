@@ -166,11 +166,13 @@ def test_ensure_today_bars_reports_failure(monkeypatch):
 def test_ensure_today_bars_burst_waits_then_retries_only_failed(monkeypatch):
     """失败超过 50 只才等，并且只重试这批。少量失败不进入这轮。"""
     conn = _mk_conn()
-    today = store._today_bj()
     n = store.FILL_BURST_MIN + 1
+    # ⚑ 2026-12-26：目标日改用 _latest_trade_day（周末回退周五）；
+    #   周末 burst 重试守卫也只在 target==最近交易日时生效。
+    today = store._latest_trade_day()
     for i in range(n):
         conn.execute("INSERT INTO bars VALUES(?,?,?,?,?,?,?)",
-                     ("%06d" % i, _days_ago(1), 1, 1, 1, 1, 100))
+                     ("%06d" % i, _days_ago(3), 1, 1, 1, 1, 100))
     conn.commit()
     calls = {"n": 0}
 
