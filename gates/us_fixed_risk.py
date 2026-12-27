@@ -10,6 +10,7 @@
          = floor(risk_budget / abs(entry - stop))
 
 窄止损回踩拿标准仓；宽止损或次级 setup 自动缩小。再按账户全额 / 现金夹上限。
+未传 max_notional 时默认单票名义不超过账户全额，避免极窄止损在省略 cash 时算出离谱杠杆。
 美股最小 1 股；A 股整手由调用方再取整，本模块只给理论股数。
 """
 from __future__ import annotations
@@ -48,6 +49,7 @@ def size_from_risk(account, risk_pct, entry, stop, cash=None,
         "setup": setup or "primary",
         "scale": PRIMARY_SCALE,
         "position_notional": None,
+        "sized_notional": None,
         "shares": 0,
         "capped_by": None,
         "formula": "shares = floor(account * risk_pct / abs(entry-stop) * scale)",
@@ -89,11 +91,16 @@ def size_from_risk(account, risk_pct, entry, stop, cash=None,
         if cap_cash < shares:
             shares = max(0, cap_cash)
             capped_by = "cash"
-    if max_notional is not None:
-        cap_n = int(float(max_notional) / entry)
+    # 省略 cash 时仍按账户全额封顶；调用方可再传入更严的 max_notional。
+    notional_cap = account if max_notional is None else float(max_notional)
+    if notional_cap > 0:
+        cap_n = int(notional_cap / entry)
         if cap_n < shares:
             shares = max(0, cap_n)
-            capped_by = "max_notional"
+            if max_notional is None:
+                capped_by = "account"
+            else:
+                capped_by = "max_notional"
     if shares < int(min_shares):
         shares = 0
         if capped_by is None:
@@ -105,6 +112,7 @@ def size_from_risk(account, risk_pct, entry, stop, cash=None,
         "risk_budget": budget,
         "scale": scale,
         "position_notional": notional,
+        "sized_notional": shares * entry,
         "shares": shares,
         "capped_by": capped_by,
         "reason": None if shares > 0 else (out.get("reason") or "shares_zero"),
