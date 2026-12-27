@@ -52,6 +52,9 @@ from levels import levels_from_bars                                # noqa: E402
 from us_short import min_entry_for_rr                              # noqa: E402
 from top_patterns import detect_head_shoulders_top                  # noqa: E402
 from top_shapes import bearish_context, ctx_grade                  # noqa: E402
+from gates.us_utad_short import (                                  # noqa: E402
+    SHORT_WATCH_EXCLUDE, analyze_short_setup, filter_short_watch,
+)
 
 POOL_PATH = os.path.join(_HERE, "us_short_watchlist.json")
 DEFAULT_POOL = ["SNDK", "MU", "SKHY", "SOXX", "LITE", "AMD"]
@@ -64,8 +67,8 @@ def load_pool(path=None):
             cfg = json.load(f) or {}
         lst = cfg.get("symbols") if isinstance(cfg, dict) else None
         if lst:
-            return [str(x).upper() for x in lst]
-    return list(DEFAULT_POOL)
+            return filter_short_watch(lst)
+    return filter_short_watch(DEFAULT_POOL)
 
 
 def _bounce_rejected(last, cands):
@@ -240,6 +243,10 @@ def one_card(sym, pairs, allow_night=True):
     card["risk_pct"] = risk_pct
     card["chased_pct"] = chased_pct
     card["day_range_pct"] = day_range_pct
+    try:
+        card["utad_short"] = analyze_short_setup(bars)
+    except Exception as e:                          # noqa: BLE001
+        card["utad_short"] = {"error": "%s: %s" % (type(e).__name__, e)}
 
     # 反向ETF 可执行价
     pair = pairs.get(sym, {})
@@ -313,6 +320,8 @@ def _verdict(c):
        · **硬约束**：结构空点未达可挂口径（RR<1.5，且不满足接近 1.5 的反抽空，且正股到 T1 不足 3% 或 RR<0.80）、无反向 ETF 映射（无法落地）。
        按老罗铁律保留 ①② 硬闸，只把口径写对，不擅自放行「未见顶就做空」。
     """
+    if str(c.get("sym") or "").upper() in SHORT_WATCH_EXCLUDE:
+        return "不推荐", "SPCX 不在做空观察池"
     if c.get("error"):
         return "不推荐", "取数/数据问题：" + c["error"]
     # 战法准入①（标的级结构前提，非旁证）：顶部破位确认 —— 否则做空=抢跑
@@ -635,7 +644,11 @@ def main():
                     help="历史复盘：禁用夜盘实时价（防实时报价污染历史窗口）")
     a = ap.parse_args()
 
-    syms = [s.upper() for s in a.symbols] if a.symbols else load_pool(a.pool)
+    raw_syms = [s.upper() for s in a.symbols] if a.symbols else load_pool(a.pool)
+    skipped = [s for s in raw_syms if s in SHORT_WATCH_EXCLUDE]
+    syms = filter_short_watch(raw_syms)
+    if skipped:
+        print("已排除做空观察池: " + ",".join(skipped))
     pairs = load_reverse_etf()
     cards = [one_card(s, pairs, allow_night=not a.asof) for s in syms]
     # ★ 夜盘数据横幅：有实时价=合成参考（非可成交盘口）；无=静态价，全部降级为计划

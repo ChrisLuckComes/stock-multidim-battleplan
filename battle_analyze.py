@@ -2278,6 +2278,20 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
         # 清掉已写的「仓位口径不一致」提示（已不交易，提示无意义）
         notes_all = [x for x in notes_all if "仓位口径不一致" not in x]
     out["sector_risk"] = _sector
+    # 回踩 setup 旁证：不改 mode / recommend / 主止损，只挂可审计字段。
+    try:
+        from gates.pullback_setup import attach_to_analysis as _attach_pb
+        _attach_pb(out, bars, market=("US" if is_us else "CN"))
+    except Exception as e:                      # noqa: BLE001
+        out["pullback_setup"] = {"eligible": False, "error": "%s: %s" % (
+            type(e).__name__, e)}
+    try:
+        from gates.us_fixed_risk import (
+            ashare_close_stop_rule, us_15m_reclaim_rule)
+        out["execution_rule"] = (us_15m_reclaim_rule() if is_us
+                                 else ashare_close_stop_rule())
+    except Exception as e:                      # noqa: BLE001
+        out["execution_rule"] = {"error": "%s: %s" % (type(e).__name__, e)}
     # ★ 板块内 RS 排位 —— 老罗 2026-12-04 改口径：RS 从「选股必要条件」降为**排序参考**，
     #   deny（后排）不再撤 odds_recommend，只标 note + rs_back_row=True，交给排序器排先后。
     #   实测依据见 gates/sector_rs.py docstring（57 板块 807 只 / 296 交易日）：
@@ -2712,6 +2726,12 @@ def summarize(r):
     L.append("=" * 72)
     L.append(" 模式 %s（%s）recommend=%s  regime=%s" % (
         p.get("mode"), p.get("verdict"), p.get("recommend"), p.get("regime")))
+    _pb = r.get("pullback_setup") or {}
+    if _pb:
+        L.append(" 回踩setup eligible=%s entry=%s stop=%s basis=%s conf=%s"
+                 % (_pb.get("eligible"), _pb.get("entry"), _pb.get("stop"),
+                    _pb.get("stop_basis"),
+                    ((_pb.get("confluence") or {}).get("names"))))
     L.append(" " + _activity_line(r.get("activity")))
     for _fk, _fcn in (("ma_ride_week", "周线"), ("ma_ride_month", "月线")):
         _fr = p.get(_fk) or {}
