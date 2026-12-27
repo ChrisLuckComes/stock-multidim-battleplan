@@ -41,6 +41,17 @@ def test_invalid_inputs_zero_shares():
     assert size_from_risk(None, 0.015, 100, 95)["shares"] == 0
 
 
+def test_ultra_narrow_stop_cannot_exceed_account_without_cash():
+    # 002916 类：止损宽约 0.037%，公式名义会远超账户。
+    sized = size_from_risk(10000, 0.015, 380.00, 379.86)
+    assert sized["shares"] <= int(10000 / 380.00)
+    assert sized["sized_notional"] <= 10000 + 1e-9
+    assert sized["capped_by"] == "account"
+    explicit = size_from_risk(10000, 0.015, 380.00, 379.86, max_notional=2000)
+    assert explicit["sized_notional"] <= 2000 + 1e-9
+    assert explicit["capped_by"] == "max_notional"
+
+
 def test_formula_matches_us_lots_when_not_forced_min_one():
     # us_lots 在 cap>=1 时至少给 1 股；宽度足够时两者股数应一致。
     account, entry, stop, rp = 5000.0, 25.0, 24.0, 0.015

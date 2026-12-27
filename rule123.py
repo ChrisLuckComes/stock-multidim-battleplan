@@ -6696,6 +6696,7 @@ def evaluate(sym, data_file=None, eod=False, *, market_regime_enabled=False, reg
     #     标记被 rebuild 丢掉，报告就看不出「T0 条件成立但不该追」的原因。
     for _k in ("pullback_setup", "pullback_authority", "pullback_legacy",
                "pullback_legacy_superseded", "pullback_skipped_for_breakout",
+               "exit_plan", "near_wall", "near_wall_r", "pullback_target",
                "ma_reclaim", "tier_t0", "t0_held_for_ride", "t0_tail",
                "meteor_pit", "meteor_pit_superseded_mode",
                "ma_ride", "ride_priority",

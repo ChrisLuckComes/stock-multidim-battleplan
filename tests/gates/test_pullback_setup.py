@@ -83,8 +83,15 @@ def test_ashare_pullback_can_qualify_without_chase():
     assert row["market"] == "CN"
     assert row["stop_confirm"] == "close"
     if row["eligible"]:
-        assert row["stop_basis"] == "pullback_low_close_confirm"
+        assert row["stop_basis"] in (
+            "pullback_low_close_confirm",
+            "pullback_low_floored_close_confirm",
+        )
         assert row["chase_blocked"] is False
+        assert row["raw_stop"] is not None
+        assert row["exit_plan"]["mode"] == "ema_trail"
+        risk = row["entry"] - row["stop"]
+        assert row["target"] + 1e-12 >= row["entry"] + 2.0 * risk
 
 
 def test_confluence_fields_present():
@@ -231,6 +238,8 @@ def test_apply_to_plan_overrides_legacy_ma_pullback():
         assert out["buy_zone"]["authority"] == "martin_luk"
         assert out["buy_zone"]["anchor"] == "ema9_reclaim"
         assert out["stop_plan"]["hard"] == out["pullback_setup"]["stop"]
+        assert out["exit_plan"]["mode"] == "ema_trail"
+        assert out["exit_plan"]["primary_trail"] == "ema21"
     else:
         assert out["recommend"] is False
         assert out["pullback_legacy_superseded"] is True
@@ -256,3 +265,85 @@ def test_plan_entry_marks_martin_luk_authority():
     assert "pullback_setup" in plan
     if plan.get("mode") == "line_pullback" and plan.get("recommend"):
         assert (plan.get("buy_zone") or {}).get("authority") == "martin_luk"
+
+
+def _cn_pullback_bars():
+    bars = with_ema9_dip_reclaim(trend_bars(60, start_px=20.0, step=0.25), dip=1.5)
+    prior_high = max(b["h"] for b in bars[-11:-1])
+    if bars[-1]["c"] > prior_high:
+        bars[-1]["c"] = prior_high - 0.05
+        bars[-1]["h"] = max(bars[-1]["h"], bars[-1]["c"])
+    return bars
+
+
+def test_ashare_weak_close_near_low_rejected():
+    bars = _cn_pullback_bars()
+    last = bars[-1]
+    high = float(last["h"])
+    low = float(last["l"])
+    last["c"] = low + 0.20 * (high - low)
+    last["o"] = max(float(last["c"]) + 0.05, low + 0.30 * (high - low))
+    row = detect(bars, market="CN")
+    loc = (float(last["c"]) - low) / (high - low)
+    assert loc < 0.35
+    assert row["checks"]["weak_close_near_low"] is True
+    assert row["eligible"] is False
+    assert "ashare_weak_close_near_low" in row["reasons"]
+
+
+def test_ashare_narrow_stop_is_floored():
+    bars = _cn_pullback_bars()
+    last = bars[-1]
+    # 窄振幅、收在上半区，同时低点仍跌破当日 9EMA，复现结构止损过窄。
+    last["l"] = 33.60
+    last["c"] = 33.70
+    last["h"] = 33.72
+    last["o"] = 33.63
+    row = detect(bars, market="CN")
+    assert row["eligible"] is True, row["reasons"]
+    atr = (row.get("confluence") or {}).get("atr")
+    floor_w = row["entry"] * 0.015
+    if atr:
+        floor_w = max(0.5 * float(atr), row["entry"] * 0.015)
+    assert row["raw_stop"] is not None
+    assert row["entry"] - row["raw_stop"] < floor_w
+    assert row["entry"] - row["stop"] + 1e-12 >= floor_w
+    assert abs(row["stop"] - min(row["raw_stop"], row["entry"] - floor_w)) < 1e-9
+    assert row["checks"]["stop_floored"] is True
+    assert row["stop_basis"] == "pullback_low_floored_close_confirm"
+
+
+def test_near_wall_below_1r_does_not_cap_target():
+    bars = _us_ready()
+    # 在末日左侧留出 right=3 确认窗，造一个刚高于收盘的摆动高点
+    swing_i = len(bars) - 5
+    entry_guess = float(bars[-1]["c"])
+    bars[swing_i]["h"] = entry_guess + 0.15
+    for j in range(swing_i - 3, swing_i + 4):
+        if j == swing_i or j < 0 or j >= len(bars):
+            continue
+        bars[j]["h"] = min(float(bars[j]["h"]), entry_guess + 0.05)
+    bars[-1]["h"] = min(float(bars[-1]["h"]), entry_guess + 0.05)
+    row = detect(bars, market="US")
+    assert row["eligible"] is True
+    risk = row["entry"] - row["stop"]
+    assert risk > 0
+    assert row["near_wall"] is not None
+    assert row["near_wall"] > row["entry"]
+    near_r = (row["near_wall"] - row["entry"]) / risk
+    assert near_r < 1.0
+    assert row["near_wall_r"] is not None
+    assert row["near_wall_r"] < 1.0
+    plan = row["exit_plan"]
+    assert plan["mode"] == "ema_trail"
+    assert plan["activate_after_r"] == 1.0
+    assert plan["primary_trail"] == "ema21"
+    assert plan["fast_trail"] == "ema9"
+    assert plan["near_wall"] == row["near_wall"]
+    assert "近墙" in plan["near_wall_note"]
+    assert row["target"] + 1e-12 >= row["entry"] + 2.0 * risk
+    out = apply_to_plan(
+        {"mode": "line_pullback", "recommend": True, "setup": "pullback"},
+        bars, market="US")
+    assert out["exit_plan"]["mode"] == "ema_trail"
+    assert out["near_wall"] == row["near_wall"]

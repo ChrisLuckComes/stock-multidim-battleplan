@@ -22,7 +22,9 @@ A 股：
   - 收盘创近端新高视为追突破，直接不合格。
   - 阴线收盘跌破 EMA21 / 汇合支撑 = 飞刀，不合格。
   - 须收盘守住 EMA21 或收回 EMA9。
-  - 止损收盘确认。
+  - 信号日收在当日振幅下 1/3（收盘位置 < 0.35）视为弱K，不合格。
+  - 止损收盘确认；结构低点过窄时抬到 max(0.5*ATR, 1.5%)。
+  - 近端摆动高点只记 near_wall，不作硬止盈；主出场为 1R 后 21EMA 跟踪。
 """
 from __future__ import annotations
 
@@ -39,7 +41,7 @@ if ROOT not in sys.path:
 import rule123 as R  # noqa: E402
 from gates.anchored_vwap import (  # noqa: E402
     anchored_vwap, atr_proxy, bar_touched, last_swing, near_level,
-    unfilled_gaps,
+    swing_indices, unfilled_gaps,
 )
 from gates.us_fixed_risk import (  # noqa: E402
     ashare_close_stop_rule, size_from_risk, us_15m_reclaim_rule,
@@ -61,6 +63,10 @@ BIG_GAIN_LOOKBACK = 10
 BIG_GAIN_PCT = 0.20
 SWING_LEFT = 3
 SWING_RIGHT = 3
+CN_WEAK_CLOSE_LOC = 0.35
+CN_STOP_ATR_MULT = 0.5
+CN_STOP_MIN_PCT = 0.015
+NEAR_WALL_NOTE = "近墙是阻力/减仓参考，不是硬止盈目标。"
 
 
 def _closes(bars):
@@ -229,6 +235,69 @@ def _is_chase_breakout(bars, lookback=CHASE_LOOKBACK):
     return float(bars[-1]["c"]) > prior_high
 
 
+def _close_location(bar):
+    high = float(bar["h"])
+    low = float(bar["l"])
+    if high <= low:
+        return None
+    return (float(bar["c"]) - low) / (high - low)
+
+
+def _cn_stop_floor(entry, atr):
+    pct_floor = float(entry) * CN_STOP_MIN_PCT
+    if atr is None:
+        return pct_floor
+    try:
+        atr_v = float(atr)
+    except (TypeError, ValueError):
+        return pct_floor
+    if atr_v <= 0:
+        return pct_floor
+    return max(CN_STOP_ATR_MULT * atr_v, pct_floor)
+
+
+def _swing_highs_above(bars, entry):
+    highs = []
+    for i in swing_indices(bars, kind="high", left=SWING_LEFT, right=SWING_RIGHT):
+        px = float(bars[i]["h"])
+        if px > float(entry):
+            highs.append(px)
+    return highs
+
+
+def _exit_targets(bars, entry, stop, atr):
+    """近墙只作减仓参考；target 不得被 <2R 近墙封顶。"""
+    risk = float(entry) - float(stop)
+    try:
+        atr_use = float(atr)
+    except (TypeError, ValueError):
+        atr_use = 0.0
+    if atr_use <= 0:
+        atr_use = float(entry) * 0.02
+    min_target = max(float(entry) + 2.0 * risk, float(entry) + 2.0 * atr_use)
+    highs = _swing_highs_above(bars, entry)
+    near_wall = min(highs) if highs else None
+    near_wall_r = None
+    if near_wall is not None and risk > 0:
+        near_wall_r = (near_wall - float(entry)) / risk
+    usable = [h for h in highs if h + 1e-12 >= min_target]
+    target = min(usable) if usable else min_target
+    exit_plan = _empty_exit_plan()
+    exit_plan["near_wall"] = near_wall
+    return target, near_wall, near_wall_r, exit_plan
+
+
+def _empty_exit_plan():
+    return {
+        "mode": "ema_trail",
+        "activate_after_r": 1.0,
+        "primary_trail": "ema21",
+        "fast_trail": "ema9",
+        "near_wall": None,
+        "near_wall_note": NEAR_WALL_NOTE,
+    }
+
+
 def _big_gain(bars):
     if len(bars) <= BIG_GAIN_LOOKBACK:
         return False, None
@@ -298,9 +367,13 @@ def detect(bars, market="US", bars_15m=None, account=None, risk_pct=None,
         "confluence": None,
         "entry": None,
         "stop": None,
+        "raw_stop": None,
         "stop_basis": None,
         "stop_confirm": rule["stop_confirm"],
         "target": None,
+        "near_wall": None,
+        "near_wall_r": None,
+        "exit_plan": _empty_exit_plan(),
         "setup": setup,
         "scale": 1.0,
         "sizing": None,
@@ -345,6 +418,10 @@ def detect(bars, market="US", bars_15m=None, account=None, risk_pct=None,
     falling_knife = bool(
         mkt == "CN" and red_bar and support is not None and close < float(support)
     )
+    close_loc = _close_location(last)
+    weak_close = bool(
+        mkt == "CN" and close_loc is not None and close_loc < CN_WEAK_CLOSE_LOC
+    )
     out["checks"] = {
         "dip_below_ema9": dip_i is not None,
         "today_dip_below_ema9": today_dip,
@@ -362,6 +439,9 @@ def detect(bars, market="US", bars_15m=None, account=None, risk_pct=None,
         "held_support": held_support,
         "falling_knife": falling_knife,
         "red_bar": red_bar,
+        "close_location": close_loc,
+        "weak_close_near_low": weak_close,
+        "stop_floored": False,
     }
     out["trend"] = trend
 
@@ -374,6 +454,8 @@ def detect(bars, market="US", bars_15m=None, account=None, risk_pct=None,
         out["reasons"].append("ashare_falling_knife_close_below_support")
     elif mkt == "CN" and not held_support:
         out["reasons"].append("ashare_close_not_holding_support")
+    if weak_close:
+        out["reasons"].append("ashare_weak_close_near_low")
 
     intra = None
     if mkt == "US" and bars_15m:
@@ -401,11 +483,11 @@ def detect(bars, market="US", bars_15m=None, account=None, risk_pct=None,
             out["reasons"].append("us_no_ema9_dip_reclaim")
     else:
         pulled = conf["count"] >= 1 and dip_i is not None
-        if pulled and not chase and held_support and not falling_knife:
+        if pulled and not chase and held_support and not falling_knife and not weak_close:
             entry = close
             stop = dip_low if dip_low is not None else st_px
             stop_basis = "pullback_low_close_confirm"
-        elif chase or falling_knife or not held_support:
+        elif chase or falling_knife or not held_support or weak_close:
             pass
         else:
             out["reasons"].append("ashare_no_pullback_confluence")
@@ -415,6 +497,19 @@ def detect(bars, market="US", bars_15m=None, account=None, risk_pct=None,
     out["stop"] = stop
     out["stop_basis"] = stop_basis
 
+    if mkt == "CN" and entry is not None and stop is not None:
+        floor_w = _cn_stop_floor(entry, conf.get("atr"))
+        raw_stop = float(stop)
+        out["raw_stop"] = raw_stop
+        if entry - raw_stop < floor_w:
+            stop = min(raw_stop, entry - floor_w)
+            stop_basis = "pullback_low_floored_close_confirm"
+            out["stop"] = stop
+            out["stop_basis"] = stop_basis
+            out["checks"]["stop_floored"] = True
+    elif stop is not None:
+        out["raw_stop"] = stop
+
     if entry is not None and stop is not None and stop >= entry:
         out["reasons"].append("stop_not_below_entry")
         entry = None
@@ -422,15 +517,13 @@ def detect(bars, market="US", bars_15m=None, account=None, risk_pct=None,
         out["entry"] = None
         out["stop"] = None
 
-    if entry is not None:
-        # 目标：近端摆动高点；没有则 entry + 2*ATR
-        _, sh = last_swing(bars, kind="high", left=SWING_LEFT, right=SWING_RIGHT)
-        atr = conf["atr"] or (entry * 0.02)
-        if sh is not None and sh > entry:
-            target = float(sh)
-        else:
-            target = entry + 2.0 * atr
+    if entry is not None and stop is not None:
+        target, near_wall, near_wall_r, exit_plan = _exit_targets(
+            bars, entry, stop, conf.get("atr"))
         out["target"] = target
+        out["near_wall"] = near_wall
+        out["near_wall_r"] = near_wall_r
+        out["exit_plan"] = exit_plan
 
     scale = 1.0
     if str(setup).lower() in ("secondary", "second", "trial"):
@@ -447,6 +540,7 @@ def detect(bars, market="US", bars_15m=None, account=None, risk_pct=None,
         signal = signal and (reclaimed or (intra and intra.get("ok")))
     else:
         signal = signal and conf["count"] >= 1 and held_support and not falling_knife
+        signal = signal and not weak_close
     out["signal"] = bool(signal)
     out["eligible"] = bool(signal)
 
@@ -488,7 +582,10 @@ def scan_history(bars, market="US", min_bars=MIN_BARS):
             "eligible": row["eligible"],
             "entry": row["entry"],
             "stop": row["stop"],
+            "raw_stop": row.get("raw_stop"),
             "stop_basis": row["stop_basis"],
+            "target": row.get("target"),
+            "near_wall": row.get("near_wall"),
             "confluence_count": (row.get("confluence") or {}).get("count"),
             "chase_blocked": row["chase_blocked"],
             "structure_intact": row["structure_intact"],
@@ -519,6 +616,9 @@ def apply_to_plan(result, bars, market="CN", bars_15m=None, sym=None):
     setup = detect(bars, market=mkt, bars_15m=bars_15m)
     result["pullback_setup"] = setup
     result["pullback_authority"] = "martin_luk"
+    result["exit_plan"] = setup.get("exit_plan")
+    result["near_wall"] = setup.get("near_wall")
+    result["near_wall_r"] = setup.get("near_wall_r")
     if result.get("top_signal_veto"):
         return result
     # 样本不够做 Martin Luk 判定时，不改写原计划，避免短序列被误杀。
@@ -576,6 +676,11 @@ def apply_to_plan(result, bars, market="CN", bars_15m=None, sym=None):
         result["stop_plan"] = sp
         result["pullback_legacy"] = legacy
         result["entry"] = round(entry, 4)
+        result["exit_plan"] = setup.get("exit_plan")
+        result["near_wall"] = setup.get("near_wall")
+        result["near_wall_r"] = setup.get("near_wall_r")
+        if setup.get("target") is not None:
+            result["pullback_target"] = round(float(setup["target"]), 4)
         return result
 
     if old_pullback:
