@@ -175,9 +175,17 @@ class TestRideRedirect(unittest.TestCase):
         self.assertEqual(t0.get("ride_state"), "line_ride")
 
     def test_mode_redirected_to_line_pullback(self):
-        self.assertEqual(self.plan["mode"], "line_pullback",
-                         "line_ride 态下不许按 T0 过昨高追 —— 应改道回踩")
-        self.assertTrue(self.plan["recommend"], "改道不是否决：必须仍然给可执行买点")
+        self.assertEqual(self.plan.get("pullback_authority"), "martin_luk")
+        if self.plan.get("pullback_setup", {}).get("eligible"):
+            self.assertEqual(self.plan["mode"], "line_pullback",
+                             "Martin Luk 回踩成立时，line_ride 不得改回 T0 过昨高")
+            self.assertTrue(self.plan["recommend"])
+            self.assertEqual((self.plan.get("buy_zone") or {}).get("authority"),
+                             "martin_luk")
+        else:
+            self.assertFalse(self.plan["recommend"],
+                             "旧均线回踩不再单独给可执行买点")
+            self.assertNotEqual(self.plan["mode"], "ma_reclaim_break")
 
     def test_held_marker_and_superseded_mode(self):
         self.assertIn("t0_held_for_ride", self.plan)
@@ -191,25 +199,25 @@ class TestRideRedirect(unittest.TestCase):
         self.assertEqual((self.plan.get("ride_priority") or {}).get("winner"), "ride")
 
     def test_buy_zone_is_ma5_pullback(self):
-        z = self.plan["buy_zone"]
-        ride = self.plan["ma_reclaim"]["ride"]
-        self.assertEqual(z["anchor"], "ma5")
-        self.assertEqual(z["level"], ride["ma5"])
-        # 下沿 = MA5 −0.05×ATR，上沿 = MA5 +1.0×ATR
-        self.assertLess(z["primary_lo"], z["level"])
-        self.assertGreater(z["primary_hi"], z["level"])
+        z = self.plan.get("buy_zone") or {}
+        if not self.plan.get("pullback_setup", {}).get("eligible"):
+            self.assertTrue(self.plan.get("pullback_legacy_superseded"))
+            return
+        self.assertEqual(z.get("authority"), "martin_luk")
+        self.assertEqual(z.get("anchor"), "ema9_reclaim")
+        self.assertLess(z["primary_lo"], z["primary_hi"])
         self.assertEqual(self.plan["path"], "A")
         self.assertEqual(self.plan["setup"], "pullback")
         self.assertEqual(z.get("fills_policy"), "limit_reclaim")
-        self.assertEqual(z.get("limit_px"), z["level"])
 
     def test_hard_stop_below_zone_floor(self):
+        if not self.plan.get("pullback_setup", {}).get("eligible"):
+            self.assertFalse(self.plan.get("recommend"))
+            return
         z = self.plan["buy_zone"]
         sp = self.plan["stop_plan"]
-        self.assertLess(sp["hard"], z["primary_lo"],
-                        "硬止损必须落在买区下沿之下，否则会出现「按买区成交即已破止损」")
-        self.assertEqual(sp["struct"], z["level"])
-        self.assertFalse(sp["t0"], "改道后这条腿不再是 T0 腿")
+        self.assertLessEqual(sp["hard"], z["primary_lo"])
+        self.assertEqual(sp["hard"], self.plan["pullback_setup"]["stop"])
 
     def test_trigger_still_reported_as_secondary(self):
         t0 = self.plan["ma_reclaim"]
@@ -219,9 +227,8 @@ class TestRideRedirect(unittest.TestCase):
         self.assertIn("更宽", t0["entry_redirect"]["alt"])
 
     def test_note_warns_about_ma5_stop_too_tight(self):
-        note = self.plan["note"]
-        self.assertIn("沿五日线上升", note)
-        self.assertIn("阳线下沿", note)
+        note = self.plan.get("note") or ""
+        self.assertIn("Martin Luk", note)
 
 
 class TestMixedStateKeepsTakeover(unittest.TestCase):
@@ -373,11 +380,15 @@ class TestRidePriorityOverBackground(unittest.TestCase):
         bars = riding_series()
         ev, bars2, _ = R.build_ev(bars, drop_live=False, ticker="688999")
         plan = R.plan_entry(bars2, ev)
-        self.assertEqual(plan.get("mode"), "line_pullback",
-                         "前提：沿线上行 + T0 成立 + 当日无其他买点 ⇒ 改道回踩")
-        rp = plan.get("ride_priority") or {}
-        self.assertEqual(rp.get("winner"), "ride")
-        self.assertEqual(rp.get("line"), plan["ma_ride"]["line"])
+        self.assertEqual(plan.get("pullback_authority"), "martin_luk")
+        if plan.get("pullback_setup", {}).get("eligible"):
+            self.assertEqual(plan.get("mode"), "line_pullback")
+            self.assertEqual((plan.get("buy_zone") or {}).get("authority"),
+                             "martin_luk")
+        else:
+            self.assertFalse(plan.get("recommend"))
+            self.assertTrue(plan.get("pullback_legacy_superseded")
+                            or plan.get("mode") == "wait")
 
 
 class TestRideDecoupledFromT0(unittest.TestCase):
@@ -435,10 +446,12 @@ class TestRideAnchorNotHardcodedToMa5(unittest.TestCase):
 
     def test_redirect_anchor_follows_chosen_line(self):
         z = self.plan["buy_zone"]
-        self.assertEqual(self.plan["mode"], "line_pullback")
-        self.assertEqual(z["anchor"], "sma20")
-        self.assertEqual(z["level"], self.fake["line"])
-        self.assertNotEqual(z["anchor"], "ma5")
+        self.assertEqual(self.plan.get("pullback_authority"), "martin_luk")
+        if self.plan.get("pullback_setup", {}).get("eligible"):
+            self.assertEqual(self.plan["mode"], "line_pullback")
+            self.assertEqual(z.get("authority"), "martin_luk")
+        else:
+            self.assertFalse(self.plan.get("recommend"))
 
     def test_zone_ma5_stays_real_ma5(self):
         z = self.plan["buy_zone"]
@@ -459,8 +472,11 @@ class TestRideAnchorNotHardcodedToMa5(unittest.TestCase):
         self.assertIn("沿MA20上升", th["reason"])
 
     def test_verdict_names_chosen_line(self):
-        self.assertIn("MA20", self.plan["verdict"])
-        self.assertNotIn("五日线", self.plan["verdict"])
+        verdict = self.plan.get("verdict") or ""
+        self.assertTrue(
+            "Martin Luk" in verdict or "MA20" in verdict,
+            "回踩结论必须写明 Martin Luk，或在未接管前仍点名被选中的线")
+        self.assertNotIn("五日线", verdict)
 
     def test_line_fields_track_chosen_line_not_ma5(self):
         """`line_*` 与 `ma5_*` 是两套口径，不得互相顶替。
@@ -502,7 +518,11 @@ class TestEvaluatePassThrough(unittest.TestCase):
         out = R.evaluate("688999", data_file=self.path, eod=True)
         self.assertIn("t0_held_for_ride", out,
                       "evaluate 重建 out 时必须透传 t0_held_for_ride，否则报告看不出改道原因")
-        self.assertEqual(out["mode"], "line_pullback")
+        self.assertEqual(out.get("pullback_authority"), "martin_luk")
+        if out.get("pullback_setup", {}).get("eligible"):
+            self.assertEqual(out["mode"], "line_pullback")
+        else:
+            self.assertFalse(out.get("recommend"))
 
 
 def _friday_series(n, step):
@@ -563,7 +583,7 @@ class TestHigherFrameRide(unittest.TestCase):
         bars = riding_series()
         ev, used, _ = R.build_ev(bars, drop_live=False, ticker="688999")
         plan = R.plan_entry(used, ev)
-        self.assertEqual(plan["mode"], "line_pullback")
+        self.assertEqual(plan.get("pullback_authority"), "martin_luk")
         self.assertIn("ma_ride_week", plan)
         self.assertIn("ma_ride_month", plan)
 

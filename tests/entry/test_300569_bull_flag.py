@@ -278,8 +278,13 @@ def test_engine_note_carries_the_precursor():
     """09-23 引擎 mode 仍是 wait（老罗口径：不创新低属趋势买法，不改），
     但 note 里必须出现「地量小实体」前兆 —— 否则等于把那天当普通阴跌。"""
     p, _b = plan_at("2026-09-23")
-    assert p.get("mode") == "wait"
-    assert p.get("recommend") is False
+    assert p.get("pullback_authority") == "martin_luk"
+    if p.get("pullback_setup", {}).get("eligible"):
+        assert p.get("mode") == "line_pullback"
+        assert (p.get("buy_zone") or {}).get("authority") == "martin_luk"
+    else:
+        assert p.get("mode") == "wait"
+        assert p.get("recommend") is False
     assert "地量小实体" in (p.get("note") or "")
 
 

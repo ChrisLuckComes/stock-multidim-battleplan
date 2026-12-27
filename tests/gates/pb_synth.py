@@ -15,7 +15,7 @@ def bar(i, o, h, l, c, v=1_000_000.0, start="2026-01-02"):
             "l": float(l), "c": float(c), "v": float(v)}
 
 
-def trend_bars(n=40, start_px=100.0, step=0.6, vol=1_000_000.0):
+def trend_bars(n=60, start_px=100.0, step=0.6, vol=1_000_000.0):
     """稳步上行，便于 EMA 与摆动点成形。"""
     out = []
     px = start_px
@@ -57,6 +57,17 @@ def utad_bars():
     fail_close = series_high - 6.0
     bars.append(bar(i + 1, series_high + 0.4, series_high + 0.6, fail_close - 0.4,
                     fail_close, 1_800_000))
+    return bars
+
+
+def downtrend_bounce_bars(n=60, start_px=120.0, step=-0.45):
+    """下降趋势里末日反抽站上仍在下行的 9EMA，用来钉死假回踩。"""
+    bars = trend_bars(n, start_px=start_px, step=step)
+    last = bars[-1]
+    last["o"] = float(last["c"]) - 0.1
+    last["c"] = float(last["c"]) + 0.8
+    last["h"] = float(last["c"]) + 0.2
+    last["l"] = float(last["o"]) - 0.3
     return bars
 
 

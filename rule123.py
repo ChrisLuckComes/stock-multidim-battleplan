@@ -6061,6 +6061,12 @@ def plan_entry(bars, ev, sym=None, *, market_regime_enabled=False, regime_index=
             _z["primary_lo_raw"], _z["primary_hi_raw"] = _lo, _hi
             _z["primary_lo"], _z["primary_hi"] = _hi, _lo
             _z["zone_swapped"] = True
+    # Martin Luk 回踩接管旧「回踩到哪条均线」战法。突破 / T0 不抢标。
+    try:
+        from gates.pullback_setup import apply_to_plan as _ml_pullback, market_of_sym
+        result = _ml_pullback(result, bars, market=market_of_sym(sym), sym=sym)
+    except Exception:
+        pass
     try:  # 市场状态闸门（取数失败/非A股/开关关 → 自然豁免，不阻断主流程）
         from gates.market_regime import compute_market_regime, apply_market_regime_gate
         mkt = compute_market_regime(sym, bars, enabled=market_regime_enabled,
@@ -6688,7 +6694,9 @@ def evaluate(sym, data_file=None, eod=False, *, market_regime_enabled=False, reg
     #   纯透传，不改 mode / recommend 语义（T0 是并行执行方案，先到先做）。
     #   ★ 2026-09-24 追加 `t0_held_for_ride`：line_ride 态下 T0 不接管，若这个
     #     标记被 rebuild 丢掉，报告就看不出「T0 条件成立但不该追」的原因。
-    for _k in ("ma_reclaim", "tier_t0", "t0_held_for_ride", "t0_tail",
+    for _k in ("pullback_setup", "pullback_authority", "pullback_legacy",
+               "pullback_legacy_superseded", "pullback_skipped_for_breakout",
+               "ma_reclaim", "tier_t0", "t0_held_for_ride", "t0_tail",
                "meteor_pit", "meteor_pit_superseded_mode",
                "ma_ride", "ride_priority",
                "ride_redirected", "ma_ride_week", "ma_ride_month",

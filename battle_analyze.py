@@ -2278,7 +2278,7 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
         # 清掉已写的「仓位口径不一致」提示（已不交易，提示无意义）
         notes_all = [x for x in notes_all if "仓位口径不一致" not in x]
     out["sector_risk"] = _sector
-    # 回踩 setup 旁证：不改 mode / recommend / 主止损，只挂可审计字段。
+    # 回踩以 Martin Luk 为准：plan_entry 已接管主买点，这里同步审计字段。
     try:
         from gates.pullback_setup import attach_to_analysis as _attach_pb
         _attach_pb(out, bars, market=("US" if is_us else "CN"))
