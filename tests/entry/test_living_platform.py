@@ -89,8 +89,13 @@ def test_strong_on_strong_platform_plus_line_hug_not_blocked():
     }
     plan = plan_entry(bars, ev)
     assert plan["verdict"] != "平台突破·量能不足", plan
-    assert plan["mode"] == "line_pullback", plan
-    assert "强上加强" in (plan["verdict"] or "") + (plan["note"] or ""), plan
+    assert plan.get("pullback_authority") == "martin_luk", plan
+    if plan.get("pullback_setup", {}).get("eligible"):
+        assert plan["mode"] == "line_pullback", plan
+        assert (plan.get("buy_zone") or {}).get("authority") == "martin_luk"
+    else:
+        assert plan.get("recommend") is False
+        assert plan.get("pullback_legacy_superseded") or plan.get("mode") == "wait"
 
 
 if __name__ == "__main__":

@@ -545,6 +545,28 @@ def main():
     except Exception as _e:
         print("  （大背景计算异常：%s: %s）" % (type(_e).__name__, _e))
     print()
+    try:
+        from gates.us_utad_short import analyze_short_setup
+        _utad = analyze_short_setup(bars)
+        _u = _utad.get("utad") or {}
+        _c = _utad.get("confluence") or {}
+        print("── UTAD / 失败高点 AVWAP / 9-21EMA 汇合（旁证，不改可挂口径）──")
+        print("  UTAD %s  原因 %s  峰值 %s  前高 %s"
+              % ("是" if _u.get("detected") else "否",
+                 _u.get("reason"),
+                 ("%.2f" % _u["peak_price"]) if _u.get("peak_price") else "—",
+                 ("%.2f" % _u["prior_high"]) if _u.get("prior_high") else "—"))
+        if _c.get("avwap_failed_high") is not None:
+            print("  失败高点 Anchored VWAP %.2f" % _c["avwap_failed_high"])
+        print("  汇合阻力 %s  命中 %s"
+              % (_c.get("count"), ",".join(_c.get("names") or []) or "无"))
+        if _utad.get("hold_style"):
+            print("  标签 %s  持有 %s 日，弱势回补（对照 SOXX/QQQ 均线与前低）"
+                  % (_utad.get("hold_style"), _utad.get("short_swing_days")))
+        print("  可挂口径仍为：T1 RR≥1.5，或反抽接近 1.5，或 RR≥0.80 且正股到 T1≥3%")
+    except Exception as _ue:
+        print("  （UTAD 旁证计算异常：%s: %s）" % (type(_ue).__name__, _ue))
+    print()
     print("── 反向 ETF 换算（买入 = 做空；sell short = 双倍做多）──")
     pair = load_reverse_etf().get(sym, {})
     etf_code = (a.etf or pair.get("etf") or "")

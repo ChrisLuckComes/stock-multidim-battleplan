@@ -646,6 +646,29 @@ def render(cfg, rows, watch_rows, senti, idx, manual, src_stat=None, snap_info=N
     return "\n".join(L)
 
 
+def _pool_breadth_scan(items):
+    """EMA50/150 宽度 + IWM/QQQ 背离。复用 fetch_us 缓存，失败不改复盘结论。"""
+    from gates.us_pool_breadth import evaluate_pool
+    bars_map = {}
+    for it in items:
+        sym = (it.get("sym") or "").strip().upper()
+        if not sym or str(sym).startswith("^"):
+            continue
+        try:
+            bars_map[sym] = fetch_us(sym).get("bars") or []
+        except Exception:
+            bars_map[sym] = []
+    try:
+        iwm = fetch_us("IWM").get("bars") or []
+    except Exception:
+        iwm = []
+    try:
+        qqq = fetch_us("QQQ").get("bars") or []
+    except Exception:
+        qqq = []
+    return evaluate_pool(bars_map, iwm_bars=iwm, qqq_bars=qqq)
+
+
 def _weekly_base_scan(items, no_cache=False):
     """周线底部观察名单。只追加过滤结果，不改日线 T0 / 突破判定。"""
     from gates.weekly_base import scan_symbols
@@ -762,11 +785,20 @@ def main():
     if a.weekly_base:
         weekly_payload = _weekly_base_scan(pool + watch, no_cache=a.no_cache)
 
+    breadth_payload = None
+    try:
+        breadth_payload = _pool_breadth_scan(pool + watch)
+    except Exception as e:                      # noqa: BLE001
+        breadth_payload = {"error": "%s: %s" % (type(e).__name__, e),
+                           "exposure_scale": 1.0}
+
     if a.json:
         payload = {"rows": rows, "watch": watch_rows,
                    "sentiment": senti, "indices": idx}
         if weekly_payload is not None:
             payload["weekly_base"] = weekly_payload
+        if breadth_payload is not None:
+            payload["pool_breadth"] = breadth_payload
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
@@ -780,6 +812,13 @@ def main():
         from gates.weekly_base import render_scan
         print()
         print(render_scan(weekly_payload), end="")
+    if breadth_payload is not None and not breadth_payload.get("error"):
+        from gates.us_pool_breadth import render_breadth
+        print()
+        print(render_breadth(breadth_payload))
+    elif breadth_payload is not None:
+        print()
+        print("【宽度温度计】计算失败：%s（敞口系数 1.0）" % breadth_payload.get("error"))
 
     if a.save:
         os.makedirs(REPORTS, exist_ok=True)
@@ -789,11 +828,16 @@ def main():
             if weekly_payload is not None:
                 from gates.weekly_base import render_scan
                 f.write("\n" + render_scan(weekly_payload))
+            if breadth_payload is not None and not breadth_payload.get("error"):
+                from gates.us_pool_breadth import render_breadth
+                f.write("\n" + render_breadth(breadth_payload) + "\n")
         pj = os.path.join(REPORTS, f"us_{day}.json")
         saved = {"rows": rows, "watch": watch_rows,
                  "sentiment": senti, "indices": idx}
         if weekly_payload is not None:
             saved["weekly_base"] = weekly_payload
+        if breadth_payload is not None:
+            saved["pool_breadth"] = breadth_payload
         with open(pj, "w", encoding="utf-8") as f:
             json.dump(saved, f, ensure_ascii=False, indent=2)
         print(f"\n[saved] {p}")

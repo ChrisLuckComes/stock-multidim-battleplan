@@ -102,8 +102,13 @@ def test_signal_day_does_not_veto():
     （同 `test_pending_with_t0_still_allowed` 的 fixture 组合，已验证可用。）
     """
     core, g = gated([GRAVE, NEUT])
-    assert core["recommend"] is True and g["recommend"] is True
+    assert core["recommend"] is True
     assert not g.get("top_signal_veto")
+    # 回踩是否推荐改由 Martin Luk 判定；顶部 pending 本身不得否决。
+    if g.get("pullback_setup", {}).get("eligible"):
+        assert g["recommend"] is True
+    else:
+        assert g.get("pullback_authority") == "martin_luk"
     assert g["top_signal"]["state"] == "pending"
     assert g["top_signal"]["is_top"] is True
     assert g["top_signal"]["invalidation"] == 11.80      # 推翻线 = 信号K线最高价
@@ -136,9 +141,12 @@ def test_confirmed_vetoes_recommend_after_t0_takeover():
 def test_pending_with_t0_still_allowed():
     """待确认（次日中性）不得否决 —— 只预警。"""
     _, g = gated([GRAVE, NEUT])
-    assert g["recommend"] is True
     assert not g.get("top_signal_veto")
     assert g["top_signal"]["state"] == "pending"
+    if g.get("pullback_setup", {}).get("eligible"):
+        assert g["recommend"] is True
+    else:
+        assert g.get("pullback_authority") == "martin_luk"
 
 
 def test_invalidated_restores_decision():

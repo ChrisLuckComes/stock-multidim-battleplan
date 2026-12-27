@@ -569,7 +569,15 @@ def build(last, entry, stop, target=None, atr=None, board=None,
         "note": NOTE_HEAD if is_cn else US_NOTE_HEAD,
         "t1_note": T1_NOTE if is_cn else US_NOTE,
         "market": "CN" if is_cn else "US",
+        "execution_rule": None,
+        "sizing_rule": "fixed_risk_div_stop_width",
     }
+    try:
+        from gates.us_fixed_risk import ashare_close_stop_rule, us_15m_reclaim_rule
+        pb["execution_rule"] = (ashare_close_stop_rule() if is_cn
+                                else us_15m_reclaim_rule())
+    except Exception:
+        pb["execution_rule"] = None
     return pb
 
 
@@ -1159,6 +1167,19 @@ def from_analysis(a, n=None):
             ]
             pb["auction"]["rules"] = ["价格必须高于 %.2f；低于结构线不接。" % floor,
                                        "只显示条件赔率，不代表可挂/已触发；重跑主引擎与当前分时。"]
+        pb.setdefault("directions", [])
+        pb["directions"].extend([
+            "回踩执行：等早盘回落到 9 EMA 下方再收回，15 分钟突破入场。",
+            "止损钉在该 15 分钟 K 线低点；止损未触及不因指数噪声提前离场。",
+            "结构仍在且信号再现允许再入场；大涨之后加仓放慢。",
+        ])
+    elif pb.get("market") == "CN":
+        pb.setdefault("directions", [])
+        pb["directions"].extend([
+            "A 股只做回踩，不追突破，防量化多头陷阱。",
+            "止损按收盘确认；T+1 当日买入当日无止损腿。",
+            "结构仍在且信号再现允许再评估再入场。",
+        ])
     return pb
 
 
