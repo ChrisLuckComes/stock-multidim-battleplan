@@ -244,6 +244,7 @@ def one_card(sym, pairs, allow_night=True):
     card["chased_pct"] = chased_pct
     card["day_range_pct"] = day_range_pct
     try:
+        # 短空标签只在 UTAD 检出时出现；汇合字段保留作诊断，不单独高亮。
         card["utad_short"] = analyze_short_setup(bars)
     except Exception as e:                          # noqa: BLE001
         card["utad_short"] = {"error": "%s: %s" % (type(e).__name__, e)}

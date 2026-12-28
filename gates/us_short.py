@@ -558,10 +558,11 @@ def main():
                  ("%.2f" % _u["prior_high"]) if _u.get("prior_high") else "—"))
         if _c.get("avwap_failed_high") is not None:
             print("  失败高点 Anchored VWAP %.2f" % _c["avwap_failed_high"])
-        print("  汇合阻力 %s  命中 %s"
+        print("  汇合阻力 %s  命中 %s（诊断，不单独触发短空）"
               % (_c.get("count"), ",".join(_c.get("names") or []) or "无"))
         if _utad.get("hold_style"):
-            print("  标签 %s  持有 %s 日，弱势回补（对照 SOXX/QQQ 均线与前低）"
+            print("  标签 %s  持有 %s 日，3 日收盘平仓优先，硬止损始终生效"
+                  "（仅见顶后下跌段；对照 SOXX/QQQ 均线与前低）"
                   % (_utad.get("hold_style"), _utad.get("short_swing_days")))
         print("  可挂口径仍为：T1 RR≥1.5，或反抽接近 1.5，或 RR≥0.80 且正股到 T1≥3%")
     except Exception as _ue:

@@ -3,7 +3,8 @@
 """美股做空旁证：UTAD / 失败突破 Anchored VWAP / 9-21EMA 与缺口汇合。
 
 不改既有可挂口径（T1 RR>=1.5，或反抽接近 1.5，或 RR>=0.80 且到 T1>=3%）。
-只追加标签：2-3 日短摆动、汇合阻力、回补参考。
+短空波段标签只在 UTAD 检出时打出；汇合字段完整保留，仅作诊断参考。
+3 日收盘平仓优先，硬止损始终生效。仅适用于见顶后下跌段，不在主升浪逆势使用。
 """
 from __future__ import annotations
 
@@ -194,7 +195,8 @@ def cover_refs(index_bars_map=None, stock_bars=None):
 def analyze_short_setup(bars, index_bars_map=None):
     utad = detect_utad(bars)
     conf = short_confluence(bars, utad=utad)
-    tag = bool(utad.get("detected") or conf.get("count", 0) >= 2)
+    # 短空标签只认 UTAD 检出；汇合 count 不再单独触发。
+    tag = bool(utad.get("detected"))
     return {
         "rule": "us_utad_short",
         "utad": utad,
@@ -204,7 +206,12 @@ def analyze_short_setup(bars, index_bars_map=None):
         "cover_into_weakness": True,
         "cover_refs": cover_refs(index_bars_map=index_bars_map, stock_bars=bars),
         "eligibility_unchanged": True,
-        "note": "旁证标签，不改 T1 RR 可挂口径",
+        "note": (
+            "仅 UTAD 检出触发短空标签，汇合只作诊断；"
+            "不改 T1 RR 可挂口径；"
+            "3 日收盘平仓优先，硬止损始终生效；"
+            "仅适用于见顶后下跌段，不在主升浪逆势使用"
+        ),
     }
 
 
