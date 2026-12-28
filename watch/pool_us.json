@@ -468,6 +468,13 @@
       "theme": "工业·航空航天部件/过程流体",
       "pos": null,
       "flag": "2026-12-24 用户指令入池。来源：2026-12-23 盘中 52 周新高名单。观察，不构成持仓。"
+    },
+    {
+      "sym": "NAVN",
+      "name": "Navan",
+      "theme": "企业差旅·费用管理(T&E)",
+      "pos": null,
+      "flag": "2026-12-28 用户指令入池。回踩 EMA9 拉起。corporate travel/expense T&E platform; watch。观察，不构成持仓。"
     }
   ],
   "watch": [],
