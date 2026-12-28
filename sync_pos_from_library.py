@@ -58,12 +58,10 @@ if HERE not in sys.path:
 CN_DB_ID = "eLKj7AvdWJyFmHYP6bCmku"
 US_DB_ID = "5ezNsvqYiC8iFY89HaFzHc"
 
-# 资料库 skill 的脚本目录；可用环境变量覆盖
-LIBRARY_SKILL_DIR = os.environ.get(
-    "LIBRARY_SKILL_DIR",
-    r"D:\workbuddy\resources\app.asar.unpacked\resources\plugins"
-    r"\workbuddy-builtin\skills\library",
-)
+# 资料库 skill 的脚本目录；复用 library_pos 的自动探测（v2 优先、v1 兼容，含版本子目录）
+import library_pos as _lp
+LIBRARY_SKILL_DIR = _lp.LIBRARY_SKILL_DIR
+LIB_API = _lp.LIB_API
 
 # 池里找不到、又要从持仓补进去的标的，人工登记 prefix / theme，避免猜错板块
 FALLBACK_META = {
@@ -110,7 +108,15 @@ def _library_script(name: str) -> str:
 
 
 def fetch_csv_from_library(token: str, db_id: str) -> str:
-    """调资料库 skill 拉整表 CSV。"""
+    """调资料库 skill 拉整表 CSV（v2: db_query.py --ask csv；v1: get_database_content.py）。"""
+    if LIB_API == "v2":
+        out = _lp._run("db_query.py",
+                       ["--target", db_id, "--target-kind", "id", "--ask", "csv"], None)
+        payload = _lp._loads(out)
+        content = payload.get("content") or ""
+        if not content.strip():
+            raise SystemExit("资料库返回的 content 为空")
+        return content
     script = _library_script("get_database_content.py")
     if not os.path.exists(script):
         raise SystemExit(
@@ -344,8 +350,9 @@ def main() -> int:
     if args.csv:
         csv_text = io.open(args.csv, encoding="utf-8").read()
     else:
-        token = (sys.stdin.readline() or "").strip()
-        if not token:
+        # v2 鉴权走 proxy 注入、不收 token；v1 仍从 stdin 首行读 token
+        token = None if LIB_API == "v2" else (sys.stdin.readline() or "").strip()
+        if not token and LIB_API == "v1":
             raise SystemExit("--token-stdin 需要 stdin 首行给 token")
         db_id = CN_DB_ID if args.market == "cn" else US_DB_ID
         csv_text = fetch_csv_from_library(token, db_id)

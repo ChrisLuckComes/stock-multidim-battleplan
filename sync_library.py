@@ -29,7 +29,10 @@ import sys
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 HERE = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-LIB = r"D:/workbuddy/resources/app.asar.unpacked/resources/plugins/workbuddy-builtin/skills/library"
+# 资料库 skill 5.13.x 改用 db_query/db_edit/db_delete，路径自动探测（v2 优先、v1 兼容）
+import library_pos as _lp
+LIB = _lp.LIBRARY_SKILL_DIR
+LIB_API = _lp.LIB_API
 TOKEN = os.environ.get("LIBRARY_TOKEN", "")
 
 MARKETS = {
@@ -55,7 +58,7 @@ MARKETS = {
 
 
 def run(script, args, stdin=None):
-    if stdin is None:
+    if stdin is None and LIB_API == "v1":
         stdin = (TOKEN + "\n").encode("utf-8")
     p = subprocess.run([sys.executable, os.path.join(LIB, script)] + args,
                        input=stdin, capture_output=True, timeout=120)
@@ -64,17 +67,33 @@ def run(script, args, stdin=None):
             p.stderr.decode("utf-8", "replace"))
 
 
+def _json_of(out):
+    """v2 输出 `KS_DB_*\\t{JSON}`，v1 输出纯 JSON。"""
+    i = out.find("{")
+    if i < 0:
+        return None
+    return json.loads(out[i:])
+
+
 def get_records(dbid):
-    rc, out, err = run("database/query_database_record.py",
-                       ["--token-stdin", "--database-id", dbid, "--page-size", "200"])
+    if LIB_API == "v2":
+        rc, out, err = run("database/db_query.py",
+                           ["--target", dbid, "--target-kind", "id",
+                            "--ask", "records", "--limit", "2000"])
+    else:
+        rc, out, err = run("database/query_database_record.py",
+                           ["--token-stdin", "--database-id", dbid, "--page-size", "200"])
     if rc != 0:
         print("query rc", rc, err)
         return None
-    i = out.find("{")
-    if i < 0:
+    payload = _json_of(out)
+    if payload is None:
         print("query 无 JSON 输出：", out[:300])
         return None
-    return json.loads(out[i:]).get("results", [])
+    if payload.get("error") or payload.get("truncated"):
+        print("query 异常：", out[:300])
+        return None
+    return payload.get("results", [])
 
 
 # ───────────────────── 标的列的拆解 ─────────────────────
@@ -247,6 +266,21 @@ def do_push(market):
                             it.get("theme", ""), "空仓观察", sd, sc,
                             it.get("note", "")))
 
+    if LIB_API == "v2":
+        if old_ids:
+            rc, out, err = run("database/db_delete.py",
+                               ["--database-id", cfg["dbid"], "--op", "delete-records",
+                                "--record-ids", json.dumps(old_ids), "--user-confirmed"])
+            print(f"[{market}] delete rc {rc} removed {len(old_ids)}")
+        payload = json.dumps({"records": records}, ensure_ascii=False).encode("utf-8")
+        rc, out, err = run("database/db_edit.py",
+                           ["--database-id", cfg["dbid"], "--op", "set-records", "--stdin"],
+                           stdin=payload)
+        ok = len(records) if "KS_DB_EDIT_OK" in out else 0
+        print(f"[{market}] add rc {rc}  写入 {len(records)} 条，成功 {ok} 条")
+        if rc != 0 or not ok:
+            print(out[:400], err[:400])
+        return
     if old_ids:
         rc, out, err = run("database/batch_delete_database_records.py",
                            ["--token-stdin", "--database-id", cfg["dbid"],
@@ -273,7 +307,7 @@ def main():
     a = ap.parse_args()
     if a.token:
         TOKEN = a.token
-    if not TOKEN:
+    if not TOKEN and LIB_API == "v1":
         print("缺少 token：用 --token 传入（会话级，1800s 过期）"); sys.exit(1)
 
     if a.pull:

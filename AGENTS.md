@@ -250,6 +250,53 @@ python gates/us_session_decide.py <TICKER> --entry <价> --stop <止损> --targe
 有 STALE 退出码 2；`--self-test` 内置样例。单测 `tests/test_evidence_policy.py`（14 项）。
 配套落盘：`references/xinkailai-chain.md`（新凯来分级 S/A/B/C/D，含原文日期与占比/业绩列）。
 
+## 1d-5. 板块/题材调研顺序：先拉全票、再筛票（老罗 2026-12-23 定）
+
+> **触发**：任何「某板块/概念有哪些正宗标的」「某题材谁最受益」「筛一个方向」类调研。
+> **病根（2026-12-23 光刻机）**：沿新闻/记忆零散拼名单 → 漏掉板块内并不出名但标签最硬的票
+> （东方嘉盛 002889：A股唯一光刻机寄售维修保税仓；华亚智能 003043：半导体设备精密金属件），
+> 老罗原话「这两个我都没听说过」——**不是票冷门，是流程反了**。
+
+**硬流程（顺序不可换）**：
+
+1. **先定位板块并拉全量成分**：东财概念板块表（如 `BK0884` 光刻机 43 只）→ `push2.eastmoney.com/api/qt/clist/get?fs=b:BK0884`；
+   断连重试；**原始成分必须落盘** `references/<topic>_constituents.json`（含代码/名称/价/涨跌/市值/PE/换手），
+   **禁止只拿搜索结果里的票当样本**。北交所（920xxx）一并拉、单独标注。
+2. **全量冷筛（不看新闻先分层）**：交易板（主板 10cm / 300·301 / 688 / 920）、一手金额、市值、停牌/无成交、上市天数（次新不足 250 日无年线，单列）。**⚑ 金额/市值只标注、不剔除**（老罗 2026-12-23：「不要按金额剔除，列出来，买不买我自己决定」）——只有停牌/无日线这类无数据才 dropped。
+3. **正宗度分层（只认原文，DS-17 同口径）**：纯正卡位 → 配套件 → 参股期权 → 材料 → 维保服务 → 概念壳；
+   每层必须给**公告/互动易原文句 + 日期**，收入占比必须给数（如超纯应材光刻设备收入 0.18 亿/3.6%，属刻蚀零部件而非光刻）。
+4. **技术面同批算**：MA20/50/120/250、ATR%、距 60/120 日高、站上年线与否、量能/换手——全样本一张表，不只挑「好看的」。
+5. **交集结论 + 反例清单**：写清「同时满足约束的剩几只」；**必须显式列出冷门/被排除票及理由**（如东方嘉盛是服务商非零件、联合化学是颜料主业+参股期权）。
+   **交付必须带全样本计数**（例：43 只 / 26 只 20cm / 站上年线 6 只），禁止只给精选名单。
+
+**美股同规则（老罗 2026-12-23 追加：「美股票多，更容易漏筛」）**：
+
+- 美股没有东财式概念板块表 ⇒ **先取「全宇宙」再筛**，来源按优先级：
+  ① 主题 ETF 全部持仓（如半导体 SOXX/SMH/SOXX 系、机器人 BOTZ/ROBO、生物 XBI/IBB、软件 IGV——可直接拉 iShares/SSGA 持仓 CSV/JSON 或 `stockanalysis.com/etf/<ticker>/holdings/`）；
+  ② 行业/主题 screener 全量（Finviz `screener` 按 Industry/Theme、StockAnalysis 行业列表、Yahoo screener）；
+  ③ 交易所/指数成分（S&P 500/400/600、Nasdaq-100）作兜底，防 ETF 只覆盖头部。
+- **同样落盘** `references/us_<topic>_constituents.json`（ticker/名称/价/市值/ADV/板块/是否 ADR/上市地），并记录来源 URL 与拉取时间；**禁止只给几只耳熟能详的票**。
+- 冷筛维度换成美股口径：市值、20 日均成交额（ADV，<$2,000 万单独标注）、股价、ADR/外国发行人、是否可融券/有期权（做空还须查 `gates/us_short.py` + `reverse_etf.json`）、财报日窗口（`us_overnight` / earnings 日期）。
+- 交付同样带全样本计数（如「ETF 成分 30 只 + screener 58 只，去重 72 只，符合市值/ADV 41 只，站上年线 19 只」），并列出「没听过但标签硬/被排除」的票与理由。
+
+**★ 代码固化（DS-18，老罗 2026-12-23「规则固化到代码里，避免漏筛」）**：口径落成
+`gates/universe_screen.py`，流程闸门不是选股器，漏一步就报错（fail-closed）：
+
+```bash
+python gates/universe_screen.py pull   --bk BK0884 --topic gkj-2026-12-23   # 分页拉满；条数!=total 抛错
+python gates/universe_screen.py screen --file references/gkj-2026-12-23_constituents.json --max-lot 10000   # --max-lot 仅标注 lot_flag，不剔除
+python gates/universe_screen.py audit  --file references/gkj-2026-12-23_constituents.json --delivered 301421,002889
+python gates/universe_screen.py merge-us --topic us-robot --source ETF:BOTZ=botz.json --source screener:finviz=finviz.json
+```
+
+- `pull`：`UniverseIncomplete`（total=0 / 分页截断 / 文件被截断）一律抛错；原始 `references/<topic>_constituents.json` 落盘。
+- `screen`：每只必须落 `status ∈ {kept, dropped}`，`dropped` 必带 `drop_reason`（仅限无数据：停牌/无日线）；**一手金额/市值只标注 `lot_flag`/`cap_flag`，不剔除**；技术面全样本同批算。
+- `audit`（交付前强制）：①交付名单里出现全样本外的票 ⇒ 错（串板块/凭记忆）；②全样本有 `status` 漏填 ⇒ 错（漏筛）；③`dropped` 无理由 ⇒ 错（假筛）；退出码 2。并打印**全样本计数块**（总数/各板/保留/剔除/站上年线）。
+- 美股 `merge-us`：≥2 路且跨类来源（ETF + screener/指数）否则抛错；去重记 `seen_in`；`us_cold_filter` 只标注 `flags`（ADV/股价/市值），不剔除。
+- 单测 `tests/test_universe_screen.py`（19 项，纯离线）。实测 BK0884 43 只全拉满（主板16/科创15/创业11/北交1），站上年线 7 只——多出的一只是 920690 捷众科技（北交所，人工表里漏掉），印证必须走代码。
+
+**样例落盘**：`references/gkj_constituents.json`（43 只原始）、`references/gkj-20cm-screen-2026-12-23.md`（分层+交集的成品）、`references/gkj-universe-2026-12-23.json`（代码全流程落盘：raw + 冷筛 + 技术面 + 计数）。
+
 ## 1e. 突破有效性闸门 → gates/breakout_hold（老罗 2026-10-14 定，301087 可孚医疗实例）
 
 > **触发**：任何「突破买法」的持有期复核 —— 突破位守没守住、盘中刺破算不算坏、洗盘还是派发。

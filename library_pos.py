@@ -7,9 +7,16 @@
   - library_pos.py           ：命令行 → 资料库（写；本文件）
 
 底层调资料库 skill 的现成脚本（不重复造轮子）：
-  database/query_database_record.py          # 读记录（拿 record_id）
-  database/batch_update_database_records.py  # 增量改记录字段
-  database/batch_add_database_records.py     # 新增记录
+  v2（5.13.x 起，自动探测优先）：
+    database/db_query.py                     # --ask schema / records（读记录拿 record_id）
+    database/db_edit.py                      # --op set-records（增量改 + 新增，回读核验）
+    database/db_delete.py                    # --op delete-records（二段式删除）
+  v1（旧版兼容，脚本仍在时）:
+    database/query_database_record.py          # 读记录（拿 record_id）
+    database/get_database_schema.py            # 读表结构
+    database/batch_update_database_records.py  # 增量改记录字段
+    database/batch_add_database_records.py     # 新增记录
+    database/batch_delete_database_records.py  # 删除记录
 
 ## 用法
 
@@ -60,12 +67,25 @@ US_DB_ID = "5ezNsvqYiC8iFY89HaFzHc"
 # 2026-11-06 修：原默认值写死 `D:\workbuddy\resources\...`（该目录已不存在），
 # 导致每次读持仓都 SystemExit ⇒ 自动化持仓档被迫退回手填兜底值。
 # 改为**自动探测**：环境变量 > WorkBuddy 安装目录 > 用户 cache 目录，逐个校验真实脚本存在。
-_LIB_PROBE_FILE = os.path.join("database", "query_database_record.py")
+# 2026-12-28 修：skill 升级 5.13.x，四个场景脚本改名 db_query/db_edit/db_delete/db_create，
+#   鉴权改为 proxy 注入、不再收 --token-stdin，输出带 `KS_DB_*\t{JSON}` 标签。
+#   探测两代脚本，v2 优先、v1 保留兼容，不再因升级而真源读取断链。
+_LIB_PROBE_V2 = os.path.join("database", "db_query.py")
+_LIB_PROBE_V1 = os.path.join("database", "query_database_record.py")
+
+
+def _api_of(d: str) -> str:
+    if d:
+        if os.path.exists(os.path.join(d, _LIB_PROBE_V2)):
+            return "v2"
+        if os.path.exists(os.path.join(d, _LIB_PROBE_V1)):
+            return "v1"
+    return ""
 
 
 def _find_library_skill_dir() -> str:
     env = os.environ.get("LIBRARY_SKILL_DIR")
-    if env and os.path.exists(os.path.join(env, _LIB_PROBE_FILE)):
+    if env and _api_of(env):
         return env
     homes = [p for p in (
         os.environ.get("LOCALAPPDATA"),
@@ -85,14 +105,30 @@ def _find_library_skill_dir() -> str:
         cache = os.path.join(h, ".workbuddy", "plugins", "cache", "workbuddy-builtin")
         cands.append(os.path.join(cache, "skills", "library"))
         cands.append(os.path.join(cache, "skill-library"))
+    # cache 下是带版本号的目录（skill-library/5.13.2-wb.../database/...），
+    # 展开一层并按名称倒序取最新；高版本优先。
+    expanded: list[str] = []
     for c in cands:
-        if os.path.exists(os.path.join(c, _LIB_PROBE_FILE)):
+        expanded.append(c)
+        if os.path.isdir(c):
+            try:
+                subs = sorted((os.path.join(c, s) for s in os.listdir(c)
+                               if os.path.isdir(os.path.join(c, s))), reverse=True)
+                expanded.extend(subs)
+            except OSError:
+                pass
+    for c in expanded:
+        if _api_of(c) == "v2":
+            return c
+    for c in expanded:
+        if _api_of(c) == "v1":
             return c
     # 探测失败时返回环境变量或首个候选，由 _run 报出完整路径便于人工定位
     return env or (cands[0] if cands else "")
 
 
 LIBRARY_SKILL_DIR = _find_library_skill_dir()
+LIB_API = _api_of(LIBRARY_SKILL_DIR)
 
 # 两表字段类型（用于把 --set 的裸值包成 PropertyValue oneof）
 FIELD_TYPE = {
@@ -138,9 +174,10 @@ def _run(script_name: str, args: list[str], token: str | None,
         )
     env = dict(os.environ)
     env.setdefault("CODEBUDDY_SKILL_DIR", LIBRARY_SKILL_DIR)
-    # stdin 内容优先级：显式传入的 body > token（delete 脚本读 --stdin 的 JSON body，
-    # 不接受 --token-stdin，鉴权由 proxy 注入，故 token 对其无意义）
-    inp = stdin_content if stdin_content is not None else (token if token is not None else None)
+    # stdin 内容优先级：显式传入的 body > token（v1 的 query/set 吃 --token-stdin；
+    # v2 鉴权由 proxy 注入，脚本不接受 --token-stdin，故 token 不进 stdin）
+    inp = stdin_content if stdin_content is not None else (
+        token if (token is not None and LIB_API == "v1") else None)
     p = subprocess.run(
         [sys.executable, script, *args],
         input=inp,
@@ -156,23 +193,38 @@ def _run(script_name: str, args: list[str], token: str | None,
 
 
 def _loads(out: str) -> dict:
+    # v2 输出形如 `KS_DB_QUERY_OK\t{...}`；v1 输出纯 JSON。
+    line = next((ln for ln in out.splitlines()
+                 if "\t" in ln and ln.split("\t", 1)[1].lstrip().startswith("{")), out)
+    if "\t" in line:
+        line = line.split("\t", 1)[1]
     try:
-        payload = json.loads(out)
+        payload = json.loads(line)
     except json.JSONDecodeError:
         raise SystemExit("资料库返回不是 JSON：%s" % out[:400])
-    if isinstance(payload, dict) and payload.get("error"):
-        raise SystemExit("资料库报错：%s" % payload["error"])
+    if isinstance(payload, dict):
+        if payload.get("error"):
+            raise SystemExit("资料库报错：%s" % payload["error"])
+        # v2 的写入回读核验失败不得当作成功
+        if payload.get("status") in ("unverified", "needs_choice", "person_not_found"):
+            raise SystemExit("资料库写入未核验：%s" % json.dumps(payload, ensure_ascii=False)[:400])
     return payload
 
 
 def query_all(token: str | None, db_id: str) -> list[dict]:
-    """拉全表记录（自动翻页）。"""
+    """拉全表记录（v2 自动翻页；v1 游标翻页）。"""
+    if LIB_API == "v2":
+        payload = _loads(_run("db_query.py",
+                              ["--target", db_id, "--target-kind", "id",
+                               "--ask", "records", "--limit", "2000"], token))
+        if payload.get("truncated"):
+            raise SystemExit("资料库记录超过 2000 条，拒绝静默截断；请分页拉取")
+        return payload.get("results") or []
     results: list[dict] = []
     cursor = None
     while True:
-        args = ["--token-stdin" if token is not None else "--token-stdin",
-                "--database-id", db_id, "--page-size", "200"]
-        # 注：脚本本身要求 --token-stdin 开关；sandbox 模式该开关无害。
+        args = ["--token-stdin", "--database-id", db_id, "--page-size", "200"]
+        # 注：v1 脚本要求 --token-stdin 开关；sandbox 模式该开关无害。
         if cursor:
             args += ["--start-cursor", cursor]
         payload = _loads(_run("query_database_record.py", args, token))
@@ -192,8 +244,13 @@ def fetch_schema(token: str | None, db_id: str) -> dict:
     （实测 2026-09-22：`invalid fields (not found in schema): [操作记录]`）。
     ⇒ 写路径必须先过 schema 校验，**--dry-run 也要拦**（预览通过 ≠ 能写）。
     """
-    payload = _loads(_run("get_database_schema.py",
-                          ["--token-stdin", "--database-id", db_id], token))
+    if LIB_API == "v2":
+        payload = _loads(_run("db_query.py",
+                              ["--target", db_id, "--target-kind", "id",
+                               "--ask", "schema"], token))
+    else:
+        payload = _loads(_run("get_database_schema.py",
+                              ["--token-stdin", "--database-id", db_id], token))
     return {p.get("name"): p.get("type") for p in (payload.get("properties") or [])}
 
 
@@ -277,6 +334,15 @@ def do_write(script: str, token, db_id, records: list[dict], dry_run: bool) -> N
         print("（--dry-run 未落库）将提交到 %s：" % db_id)
         print(json.dumps(records, ensure_ascii=False, indent=2))
         return
+    if LIB_API == "v2":
+        # db_edit.py set-records 支持增量更新（带 record_id）与新增（无 record_id），
+        # 写后逐条回读核验；unverified 由 _loads 拦截。
+        payload = json.dumps({"records": records}, ensure_ascii=False)
+        out = _run("db_edit.py", ["--database-id", db_id, "--op", "set-records", "--stdin"],
+                   token, stdin_content=payload)
+        _loads(out)
+        print(out.splitlines()[0])
+        return
     out = _run(script, ["--token-stdin", "--database-id", db_id, "--records", body], token)
     print(out)
 
@@ -286,7 +352,15 @@ def do_delete(token, db_id, record_ids: list[str], dry_run: bool) -> None:
     if dry_run:
         print("（--dry-run 未落库）将删除 record_ids：", record_ids)
         return
-    # batch_delete_database_records.py 走 --stdin 读 JSON body；鉴权由 proxy 注入
+    if LIB_API == "v2":
+        # db_delete.py 二段式；--user-confirmed 由用户显式 delete 命令给出
+        out = _run("db_delete.py", ["--database-id", db_id, "--op", "delete-records",
+                                    "--record-ids", json.dumps(record_ids, ensure_ascii=False),
+                                    "--user-confirmed"], token)
+        _loads(out)
+        print(out.splitlines()[0])
+        return
+    # v1: batch_delete_database_records.py 走 --stdin 读 JSON body；鉴权由 proxy 注入
     out = _run("batch_delete_database_records.py", ["--stdin"], token, stdin_content=body)
     print(out)
 
