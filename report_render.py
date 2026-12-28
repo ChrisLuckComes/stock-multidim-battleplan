@@ -477,7 +477,7 @@ def build_best(a, n):
 
 
 def dip_plan_sentence(a):
-    """回测分批低吸计划（老罗默认 −1.5% 买一半、−2% 稳住再买一半）。
+    """回测分批低吸计划（老罗 2026-12-28：**按个股插针分布与回测自动定档，不写死百分比**）。
 
     独立于 odds_recommend：即使引擎判 wait / 无主推档，等回踩的低吸档仍要可见。
     ★ 2026-12-25 美股同样放开（老罗拍板 A +「盘前夜盘也算」）：
@@ -489,6 +489,7 @@ def dip_plan_sentence(a):
         return ""
     is_us = (a.get("meta") or {}).get("market", "CN").upper() == "US"
     bm = dp.get("bt_meta") or {}
+    sel = dp.get("selection") or {}
     seg = "；".join(
         "开盘−%.1f%% 买%s（回测成交%s%% / 成功率%s%% / 均值%s / 最差%s）"
         % (t["dip_pct"], num((t.get("weight") or 0) * 100, 0) + "%",
@@ -499,9 +500,12 @@ def dip_plan_sentence(a):
             "回测分母仅常规盘日线（历史无多年24×5分钟），不虚增胜率。"
             if is_us else
             "基准＝<b>次日开盘价×(1−折价)</b>，非昨收、非MA5；实操以当日开盘价计算。")
-    return ("★ 回测分批低吸计划（%s→%s，上升趋势日 %s，亏&gt;1%%为失败）：%s。%s"
+    how = ("按本股回测自动定档（成功率≥%s%%下取成交率最高为首档，更深达标档取均值>0且成功率最高）"
+           % num(sel.get("target_win"), 0) if dp.get("auto") and sel else
+           "手工指定档位")
+    return ("★ 回测分批低吸计划（%s→%s，上升趋势日 %s，亏&gt;1%%为失败；%s）：%s。%s"
             % (bm.get("from", "—"), bm.get("to", "—"),
-               num(bm.get("trend_days"), 0), seg, tail))
+               num(bm.get("trend_days"), 0), how, seg, tail))
 
 
 def build_mode_rows(a):

@@ -186,3 +186,21 @@ def test_report_render_us_shows_dip_plan_24h():
     assert "回测分批低吸计划" in note
     assert "24h 可执行" in note and "盘前夜盘" in note
     assert "均值+0.71%" in html and "最差-4.20%" in html
+
+
+def test_engine_dip_plan_auto_selected_and_report_label():
+    """★ 2026-12-28 老罗定：主引擎分批档按个股数据自动算，不写死百分比。"""
+    from gates import dip_buy as D
+    bars = _uptrend_bars()
+    for b in bars[30:-1]:
+        b["l"] = b["o"] * 0.96  # 制造历史下探，使各档有成交样本
+    bt = BA.dip_backtest_of(bars, dips=D.GRID_DIPS, mode="ma50")
+    sp = D.split_plan(open_px=None, bt=bt)
+    assert sp["ok"] and sp["auto"] is True
+    assert len(sp["tranches"]) in (1, 2)
+    assert all(t["dip_pct"] in D.GRID_DIPS for t in sp["tranches"])
+    assert sp["selection"]["rule"]
+    a = {"meta": {"market": "CN"}, "dip_plan": sp}
+    txt = RR.dip_plan_sentence(a)
+    assert "按本股回测自动定档" in txt
+    assert "成功率≥80%" in txt

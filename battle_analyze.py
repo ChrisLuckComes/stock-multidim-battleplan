@@ -1882,7 +1882,8 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
     #   （前一日双均线趋势无前视；挂 O×(1−d%)；买入到收盘亏>1%算失败）。
     #   ★ 老罗拍板 A +「盘前夜盘也算」：美股同样放开，且 24h 任意时段触及即成交；
     #     回测分母仍只用常规盘日线（历史无多年24×5分钟），盘前夜盘更低价属实盘额外便宜。
-    #   dips 覆盖默认档 + 候选档折价 + 分批档 1.5/2.0。
+    #   ★ 2026-12-28 老罗定：档位禁止写死百分比，按个股细网格回测曲线自动选档
+    #     （达标中取成交率最高为第一档，更深档中取成功率最高为第二档）。
     dip_bt, dip_plan = None, None
     _lc = bars[-1]["c"] if bars else None
     _cd = sorted(set(
@@ -1891,17 +1892,17 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
     )) if _lc else []
     try:
         from gates import dip_buy as _dip_buy
-        _dd = sorted(set(list(_dip_buy.DEFAULT_DIPS) + _cd + [1.5, 2.0]))
+        _dd = sorted(set(list(_dip_buy.GRID_DIPS) + _cd))
     except ImportError:
-        _dd = sorted(set([1.5, 2.0] + _cd))
+        _dd = sorted(set([1.0, 1.5, 2.0, 2.5, 3.0] + _cd))
     dip_bt = dip_backtest_of(bars, dips=_dd, us=is_us)
     attach_dip_bt(odds, dip_bt, _lc, us=is_us)
     if dip_bt and dip_bt.get("ok"):
         try:
             from gates import dip_buy as _dip_buy
             dip_plan = _dip_buy.split_plan(
-                open_px=None, dips=(1.5, 2.0), weights=(0.5, 0.5),
-                bt=dip_bt, stop=z.get("struct_stop"), us=is_us)
+                open_px=None, bt=dip_bt,
+                stop=z.get("struct_stop"), us=is_us)
         except ImportError:
             pass
     rec = pick_recommend(odds, z, bars=bars, us=is_us, no_chase=_no_chase,

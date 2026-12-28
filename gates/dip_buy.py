@@ -28,6 +28,11 @@ import sys
 
 MIN_BARS = 30
 DEFAULT_DIPS = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0)
+# 个股定档扫描网格（老罗 2026-12-28：「参数不能写死，按个股数据确定」）：
+# 细网格回测后由 suggest_dips_from_table 按该股自身成交率/成功率曲线选档。
+GRID_DIPS = tuple(round(0.4 + 0.2 * i, 1) for i in range(26))  # 0.4% ~ 5.4%
+TARGET_WIN = 80.0   # 选档成功率底线（沿用 pick_dip 的 min_win，非价格百分比）
+MIN_FILLED = 8      # 单档最小成交笔数，防小样本噪声
 
 
 def percentile(values, p):
@@ -300,17 +305,83 @@ def backtest_for_entry(bars, entry, last_close=None, mode="p1p2",
     return row
 
 
-def split_plan(open_px=None, dips=(1.5, 2.0), weights=(0.5, 0.5), bt=None,
-               stop=None, min_win=None, us=False):
-    """分批低吸计划（老罗 2026-12-25 定：「−1.5% 买一半，−2% 稳住再买一半」）。
+def suggest_dips_from_table(table, target_win=TARGET_WIN, min_filled=MIN_FILLED,
+                            min_gap=0.3):
+    """按**个股自身回测曲线**选分批低吸折价档，不写死任何百分比（老罗 2026-12-28 定）。
 
-    每档价 = 次日开盘价 O × (1 − dip%)；open_px=None 时只给比例与回测证据，
-    不臆造价格。bt 为 backtest_dip 结果，按 dip_pct 精确匹配（容差 0.01）。
+    判据（可解释、无价格魔数）：
+      1. 第一档 = 成功率 ≥ target_win 且成交笔数 ≥ min_filled 的档中**成交率最高**者
+         ⇒ 在不降胜率的前提下尽量浅挂，不让「本来能买到的价」被卡死；
+      2. 第二档 = 更深的达标档（d ≥ d1 + min_gap）中**均值>0 且成功率最高**者
+         ⇒ 给深坑留第二笔，不把第二笔接在负期望档上；若无均值>0 的更深达标档，
+           退化为更深达标档中均值最高者；仍无则只出一档；
+      3. 无达标档 / 样本不足 ⇒ ok=False，fail-closed，不臆造档位。
+    """
+    cand = [r for r in (table or [])
+            if r.get("win_rate") is not None and r.get("fill_rate") is not None
+            and r.get("filled", 0) >= min_filled and r["win_rate"] >= target_win]
+    if not cand:
+        return {"ok": False, "reason": "无满足成功率≥%.1f%%且成交≥%d笔的档，不臆造档位"
+                % (target_win, min_filled)}
+    d1 = max(cand, key=lambda r: (r["fill_rate"], r["win_rate"], -r["dip_pct"]))
+    deeper = [r for r in cand if r["dip_pct"] >= d1["dip_pct"] + min_gap]
+    positive = [r for r in deeper if (r.get("avg_ret") or 0) > 0]
+    if positive:
+        d2 = max(positive, key=lambda r: (r["win_rate"], r["avg_ret"], r["fill_rate"], -r["dip_pct"]))
+        picks = [d1, d2]
+    elif deeper:
+        d2 = max(deeper, key=lambda r: (r.get("avg_ret") or 0, r["win_rate"], r["fill_rate"]))
+        picks = [d1, d2]
+    else:
+        picks = [d1]
+    return {"ok": True, "dips": tuple(r["dip_pct"] for r in picks),
+            "weights": tuple(round(1.0 / len(picks), 3) for _ in picks),
+            "target_win": target_win, "min_filled": min_filled,
+            "qualified": True, "auto": True,
+            "rule": "第一档=达标中成交率最高（最浅且胜率≥%.1f%%）；第二档=更深达标档中均值>0且成功率最高"
+                    % target_win,
+            "picks": picks}
+
+
+def suggest_dips(bars, mode="p1p2", fail_loss=1.0, target_win=TARGET_WIN,
+                 min_filled=MIN_FILLED, start_idx=None, us=False,
+                 grid=GRID_DIPS):
+    """用个股细网格回测自动定档；返回自带 bt，主引擎可直接复用。"""
+    bt = backtest_dip(bars, mode=mode, dips=grid, fail_loss=fail_loss,
+                      start_idx=start_idx, us=us)
+    if not bt.get("ok"):
+        return {"ok": False, "reason": bt.get("reason"), "bt": bt}
+    sel = suggest_dips_from_table(bt["table"], target_win=target_win,
+                                  min_filled=min_filled)
+    sel["bt"] = bt
+    return sel
+
+
+def split_plan(open_px=None, dips=None, weights=None, bt=None,
+               stop=None, min_win=None, us=False):
+    """分批低吸计划（老罗 2026-12-28 定：**按个股数据自动定档，禁止写死百分比**）。
+
+    dips=None 时由 suggest_dips_from_table 按 bt 的个股回测曲线自动选档；
+    显式传 dips/weights 仅供手工指定或单测。每档价 = 次日开盘价 O × (1 − dip%)；
+    open_px=None 时只给比例与回测证据，不臆造价格。
     us=True ⇒ 美股 24h 可执行：夜盘/盘前/盘中/盘后任一触及即成交，盘前夜盘更低价优先捡。
     """
+    table = (bt or {}).get("table") or []
+    auto = False
+    selection = None
+    if dips is None:
+        if not table:
+            return {"ok": False, "reason": "无个股回测数据，无法自动定档"}
+        selection = suggest_dips_from_table(table)
+        if not selection.get("ok"):
+            return selection
+        dips, weights = selection["dips"], selection["weights"]
+        auto = True
+    else:
+        if weights is None:
+            weights = tuple(round(1.0 / len(dips), 3) for _ in dips)
     if len(dips) != len(weights) or abs(sum(weights) - 1.0) > 1e-6:
         return {"ok": False, "reason": "dips/weights 长度不等或权重之和不为 1"}
-    table = (bt or {}).get("table") or []
     by_dip = {r["dip_pct"]: r for r in table}
     tranches = []
     for d, w in zip(dips, weights):
@@ -340,6 +411,10 @@ def split_plan(open_px=None, dips=(1.5, 2.0), weights=(0.5, 0.5), bt=None,
                       "盘前夜盘更低价优先捡；回测分母仅常规盘日线" if us else
                       "次日开盘价 O × (1 − dip%)（非昨收、非MA5）"),
             "extended_hours": bool(us),
+            "auto": auto,
+            "selection": ({"rule": selection["rule"],
+                           "target_win": selection["target_win"],
+                           "min_filled": selection["min_filled"]} if selection else None),
             "open": open_px, "stop": stop,
             "tranches": tranches,
             "bt_ok": ok_bt,

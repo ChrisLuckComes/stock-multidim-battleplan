@@ -235,3 +235,44 @@ def test_us_split_plan_and_backtest_session_basis():
     assert sp["ok"] and sp["extended_hours"] is True
     assert "24h" in sp["basis"] and "盘前夜盘" in sp["basis"]
     assert "session_basis" in sp["bt_meta"]
+
+
+def test_suggest_dips_from_table_is_data_driven_not_hardcoded():
+    """★ 2026-12-28 老罗定：档位按个股插针/回测数据算，不写死百分比。"""
+    from gates.dip_buy import suggest_dips_from_table, suggest_dips, GRID_DIPS
+    # 浅插针票：1.0% 就已有 62% 成交、胜率 84%
+    shallow = [
+        {"dip_pct": 0.6, "fill_rate": 78.0, "win_rate": 76.0, "filled": 20, "avg_ret": 0.4, "worst_ret": -3.0},
+        {"dip_pct": 0.8, "fill_rate": 70.0, "win_rate": 79.0, "filled": 18, "avg_ret": 0.5, "worst_ret": -2.8},
+        {"dip_pct": 1.0, "fill_rate": 62.0, "win_rate": 84.0, "filled": 16, "avg_ret": 0.7, "worst_ret": -2.5},
+        {"dip_pct": 1.4, "fill_rate": 48.0, "win_rate": 86.0, "filled": 12, "avg_ret": 0.6, "worst_ret": -2.0},
+        {"dip_pct": 2.0, "fill_rate": 32.0, "win_rate": 88.0, "filled": 8, "avg_ret": 0.6, "worst_ret": -1.8},
+    ]
+    # 深插针票：要 2.6% 才达到 82% 胜率
+    deep = [
+        {"dip_pct": 1.0, "fill_rate": 65.0, "win_rate": 66.0, "filled": 20, "avg_ret": -0.3, "worst_ret": -6.0},
+        {"dip_pct": 1.8, "fill_rate": 50.0, "win_rate": 74.0, "filled": 15, "avg_ret": 0.1, "worst_ret": -5.0},
+        {"dip_pct": 2.6, "fill_rate": 38.0, "win_rate": 82.0, "filled": 11, "avg_ret": 0.5, "worst_ret": -3.5},
+        {"dip_pct": 3.4, "fill_rate": 25.0, "win_rate": 87.0, "filled": 7, "avg_ret": 0.6, "worst_ret": -3.0},
+    ]
+    s1 = suggest_dips_from_table(shallow)
+    s2 = suggest_dips_from_table(deep)
+    assert s1["ok"] and s1["dips"] == (1.0, 2.0)
+    assert s2["ok"] and s2["dips"] == (2.6,)
+    assert s1["dips"] != s2["dips"]
+    bt = {"ok": True, "table": shallow, "mode": "ma50", "from": "2024-01-01",
+          "to": "2026-12-28", "trend_days": 30, "fail_loss": 1.0}
+    sp = split_plan(open_px=10.0, bt=bt)
+    assert sp["ok"] and sp["auto"] is True
+    assert [t["dip_pct"] for t in sp["tranches"]] == [1.0, 2.0]
+    assert sp["tranches"][0]["buy"] == 9.9
+    assert sp["selection"]["target_win"] == 80.0
+    # 显式传参仍可用（向后兼容）
+    assert [t["dip_pct"] for t in split_plan(10.0, dips=(1.5, 2.0), bt=bt)["tranches"]] == [1.5, 2.0]
+    # fail-closed：无达标档 / 无回测数据
+    assert suggest_dips_from_table(deep, target_win=95.0)["ok"] is False
+    assert split_plan(10.0, bt=None)["ok"] is False
+    # suggest_dips 走细网格
+    bars = _bars([10.0 + 0.05 * i for i in range(80)], extra_wick=0.02)
+    sd = suggest_dips(bars, mode="ma50")
+    assert sd["ok"] and all(d in GRID_DIPS for d in sd["dips"])
