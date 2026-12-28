@@ -24,6 +24,7 @@ fail-closed：bars 不足或取数失败 ⇒ ok=False，不臆造分位或成功
 import argparse
 import datetime
 import json
+import os
 import sys
 
 MIN_BARS = 30
@@ -198,8 +199,25 @@ def trend_ok(bars, idx, mode="p1p2"):
     raise ValueError("unknown trend mode: %s" % mode)
 
 
+def drop_unclosed(bars, us=False, now=None):
+    """铁律18：末根日期晚于最近已完成交易日 ⇒ 盘中半日 bar，剔除后再回测。
+
+    只做本地时钟 + 日期比较，不联网；时钟异常时回退原 bars（不误杀）。
+    """
+    if not bars:
+        return bars
+    try:
+        from bars_source import last_completed_session
+        need = last_completed_session("US" if us else "ASH", now=now).isoformat()
+        if str(bars[-1].get("d") or "") > need:
+            return bars[:-1]
+    except Exception:                           # noqa: BLE001
+        pass
+    return bars
+
+
 def backtest_dip(bars, mode="p1p2", dips=DEFAULT_DIPS, fail_loss=1.0,
-                 use_prev_trend=True, start_idx=None, us=False):
+                 use_prev_trend=True, start_idx=None, us=False, now=None):
     """上升趋势低吸回测。
     规则：前一日趋势为上升趋势 ⇒ 当日挂 O×(1-d/100)；若 L≤buy 视为成交，
     收盘 C 相对 buy 的收益 < -fail_loss 算失败，其余算成功。
@@ -209,6 +227,7 @@ def backtest_dip(bars, mode="p1p2", dips=DEFAULT_DIPS, fail_loss=1.0,
       实盘执行按 24h 任意时段（夜盘 20:00–03:59 / 盘前 04:00–09:30 / 常规盘 / 盘后）
       触及挂单价即成交，盘前夜盘出现更低价则优先捡，见 best_extended_buy。
     """
+    bars = drop_unclosed(bars, us=us, now=now)
     if not bars or len(bars) < MIN_BARS + 5:
         return {"ok": False, "reason": "bars 不足"}
     dips = sorted(set(float(x) for x in dips))
@@ -313,8 +332,7 @@ def suggest_dips_from_table(table, target_win=TARGET_WIN, min_filled=MIN_FILLED,
       1. 第一档 = 成功率 ≥ target_win 且成交笔数 ≥ min_filled 的档中**成交率最高**者
          ⇒ 在不降胜率的前提下尽量浅挂，不让「本来能买到的价」被卡死；
       2. 第二档 = 更深的达标档（d ≥ d1 + min_gap）中**均值>0 且成功率最高**者
-         ⇒ 给深坑留第二笔，不把第二笔接在负期望档上；若无均值>0 的更深达标档，
-           退化为更深达标档中均值最高者；仍无则只出一档；
+         ⇒ 给深坑留第二笔，不把第二笔接在负期望档上；无均值>0 的更深达标档则只出一档；
       3. 无达标档 / 样本不足 ⇒ ok=False，fail-closed，不臆造档位。
     """
     cand = [r for r in (table or [])
@@ -329,10 +347,8 @@ def suggest_dips_from_table(table, target_win=TARGET_WIN, min_filled=MIN_FILLED,
     if positive:
         d2 = max(positive, key=lambda r: (r["win_rate"], r["avg_ret"], r["fill_rate"], -r["dip_pct"]))
         picks = [d1, d2]
-    elif deeper:
-        d2 = max(deeper, key=lambda r: (r.get("avg_ret") or 0, r["win_rate"], r["fill_rate"]))
-        picks = [d1, d2]
     else:
+        # 更深的达标档全为负期望 ⇒ 只出一档，绝不把第二笔接在亏损期望档上
         picks = [d1]
     return {"ok": True, "dips": tuple(r["dip_pct"] for r in picks),
             "weights": tuple(round(1.0 / len(picks), 3) for _ in picks),
@@ -468,6 +484,60 @@ def best_extended_buy(limit_px, session_lows=None, regular_open=None):
                     % (SESSION_LABELS.get(sess, sess), px, limit_px)}
 
 
+def session_lows_from_quote(q):
+    """从 Nasdaq 实时报价提取**真实观测**时段最低价；无观测的时段不臆造。
+
+    q = fetch_market.fetch_us 的 quote（session / low / ohlc_basis / extended）。
+    仅 ohlc_basis == "today" 的当日区间低点入表；快照/缓存/离线口径一律不认。
+    """
+    if not isinstance(q, dict):
+        return {}
+    lows = {}
+    sess = str(q.get("session") or "").lower()
+    low = q.get("low")
+    if isinstance(low, (int, float)) and low > 0 and q.get("ohlc_basis") == "today":
+        if "pre" in sess:
+            key = "premarket"
+        elif "after" in sess:
+            key = "afterhours"
+        elif "open" in sess or "trading session" in sess:
+            key = "regular"
+        else:
+            key = None
+        if key:
+            lows[key] = float(low)
+    ext = q.get("extended")
+    if isinstance(ext, dict):
+        elow = ext.get("low")
+        if isinstance(elow, (int, float)) and elow > 0:
+            esess = str(ext.get("session") or sess).lower()
+            if "pre" in esess:
+                lows.setdefault("premarket", float(elow))
+            elif "after" in esess:
+                lows.setdefault("afterhours", float(elow))
+    return lows
+
+
+def extended_buy_plan(split, session_lows=None, regular_open=None):
+    """把 24h 真实观测时段低点套到自动定档分批价上，给出实际可捡价。
+
+    不与 best_extended_buy 重复臆造：未观测到 ≤ 挂单价的时段仍 filled=False。
+    """
+    if not (split and split.get("ok")):
+        return {"ok": False, "reason": "无有效分批低吸计划"}
+    tranches = []
+    for t in split.get("tranches") or []:
+        ev = best_extended_buy(t.get("buy"), session_lows=session_lows,
+                               regular_open=regular_open)
+        row = dict(t)
+        row["extended"] = ev
+        tranches.append(row)
+    return {"ok": True, "extended_hours": True,
+            "session_lows": {k: round(v, 4) for k, v in (session_lows or {}).items()},
+            "tranches": tranches,
+            "any_filled": any((x.get("extended") or {}).get("filled") for x in tranches)}
+
+
 def pick_dip(bt, min_fill=15.0, min_win=80.0):
     """在成交率≥min_fill 且成功率≥min_win 的档中，取成功率最高、成交率次优者；
     若没有达标档，返回成交率≥min_fill 中成功率最高者。
@@ -486,9 +556,13 @@ def pick_dip(bt, min_fill=15.0, min_win=80.0):
 
 
 def build(code, bars, days=4, ma_n=5, window=60, last_date=None, scenarios=None,
-          open_px=None, trend="p1p2", dips=DEFAULT_DIPS, fail_loss=1.0,
+          open_px=None, trend="p1p2", dips=GRID_DIPS, fail_loss=1.0,
           start_idx=None, us=False):
-    """总入口：bars=[{d,o,h,l,c,v}] 旧→新。"""
+    """总入口：bars=[{d,o,h,l,c,v}] 旧→新。
+
+    2026-12-28 口径统一：CLI 默认走细网格 GRID_DIPS + split_plan 自动定档，
+    与主引擎 battle_analyze 完全一致；pick/live 仅保留作旧口径参考。
+    """
     if not bars or len(bars) < max(ma_n, MIN_BARS):
         return {"ok": False, "code": code, "reason": "bars 不足或取数失败"}
     closes = [b["c"] for b in bars]
@@ -502,6 +576,7 @@ def build(code, bars, days=4, ma_n=5, window=60, last_date=None, scenarios=None,
     obands = open_dip_bands(open_px, wk) if open_px else None
     bt = backtest_dip(bars, mode=trend, dips=dips, fail_loss=fail_loss,
                       start_idx=start_idx, us=us)
+    split = split_plan(open_px=open_px, bt=bt, us=us) if bt.get("ok") else None
     pick = pick_dip(bt)
     live = None
     if open_px and pick:
@@ -511,7 +586,8 @@ def build(code, bars, days=4, ma_n=5, window=60, last_date=None, scenarios=None,
     return {"ok": True, "code": code,
             "as_of": bars[-1].get("d"), "close": closes[-1],
             "forecast": fc, "wick": wk, "entry_bands": bands,
-            "open_dip_bands": obands, "backtest": bt, "pick": pick, "live": live}
+            "open_dip_bands": obands, "backtest": bt, "split": split,
+            "pick": pick, "live": live}
 
 
 def render(res):
@@ -540,16 +616,27 @@ def render(res):
                    r["losses"],
                    "—" if r["avg_ret"] is None else "%+.2f" % r["avg_ret"],
                    "—" if r["worst_ret"] is None else "%+.2f" % r["worst_ret"]))
+        sp = res.get("split")
+        if sp and sp.get("ok"):
+            print("\n[1b] 自动定档分批低吸计划（按本股回测曲线，与主引擎同口径）")
+            for t in sp["tranches"]:
+                buy_txt = (" ⇒ 挂 %.3f" % t["buy"]) if t.get("buy") else ""
+                print("  开盘 −%.1f%% 买%.0f%%%s（成交率 %s%% / 成功率 %s%% / 均值 %s / 最差 %s）" %
+                      (t["dip_pct"], t["weight"] * 100, buy_txt,
+                       t["hist_fill_rate"], t["hist_win_rate"],
+                       "—" if t["avg_ret"] is None else "%+.2f%%" % t["avg_ret"],
+                       "—" if t["worst_ret"] is None else "%+.2f%%" % t["worst_ret"]))
+        elif sp:
+            print("\n[1b] 自动定档不可用：%s" % sp.get("reason"))
         pk = res["pick"]
         if pk:
-            print("  ⇒ 推荐低吸档：开盘 −%.1f%%（成交率 %.1f%%、成功率 %.1f%%、均值 %+.2f%%；%s）" %
-                  (pk["dip_pct"], pk["fill_rate"], pk["win_rate"], pk["avg_ret"],
-                   "达标" if pk["qualified"] else "无达标档，取可达档中最高成功率"))
+            print("  （旧口径参考 pick_dip：开盘 −%.1f%%、成功率 %.1f%%；不作为主推）" %
+                  (pk["dip_pct"], pk["win_rate"]))
     else:
         print("\n[1] 上升趋势回测不可用：%s" % bt.get("reason"))
     if res.get("live"):
         lv = res["live"]
-        print("  ⇒ 当日低吸挂单价：开盘 %.3f × (1−%.1f%%) = **%.3f**" %
+        print("  （旧口径参考挂单价：开盘 %.3f × (1−%.1f%%) = %.3f）" %
               (lv["open"], lv["dip_pct"], lv["buy"]))
     wk = res["wick"]
     if wk.get("ok"):
@@ -585,18 +672,22 @@ def main():
     ap.add_argument("--window", type=int, default=60, help="插针统计窗口，默认60日")
     ap.add_argument("--trend", default="p1p2", choices=("p1p2", "p1", "ma50"),
                     help="上升趋势口径，默认双均线P1/P2")
-    ap.add_argument("--dips", default=",".join(str(x) for x in DEFAULT_DIPS),
-                    help="回测折价档(%)，逗号分隔")
+    ap.add_argument("--dips", default=",".join(str(x) for x in GRID_DIPS),
+                    help="回测折价档(%)，默认细网格 0.4~5.4 供自动定档，逗号分隔")
     ap.add_argument("--fail-loss", type=float, default=1.0,
                     help="失败阈值(%)，默认1.0：买入到收盘亏损>1%%算失败")
     ap.add_argument("--open", type=float, dest="open_px",
                     help="给定当日开盘价以输出可执行低吸挂单价")
-    ap.add_argument("--bars", type=int, default=700, help="取数根数，默认700")
+    ap.add_argument("--bars", type=int, default=330,
+                    help="取数根数，默认330（与主引擎 battle_analyze n=330 同源同窗）")
     ap.add_argument("--data", help="本地日线 JSON（含 bars 键）")
     ap.add_argument("--us", action="store_true",
                     help="美股 24h 可执行口径（夜盘/盘前/盘中/盘后触及即成交，回测分母仅常规盘日线）")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args()
+    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
     dips = [float(x) for x in a.dips.split(",") if x.strip()]
     all_out = []
     for code in a.codes:
@@ -605,11 +696,21 @@ def main():
             d = json.load(open(a.data, encoding="utf-8"))
             bars = d.get("bars") or (d.get("data", {}) or {}).get("bars")
         if not bars:
+            # ★ 与主引擎 battle_analyze 同源（bars_source），避免前复权/不复权
+            #   与当日未收盘 bar 导致 CLI 与报告自动定档分叉。
             try:
-                from gates.quick_strength import fetch_stock_bars
-            except ImportError:
-                from quick_strength import fetch_stock_bars
-            bars = fetch_stock_bars(code, n=a.bars)
+                from bars_source import ash_bars as _ash_bars, us_quote as _us_quote
+                if a.us:
+                    bars = list((_us_quote(code, min_bars=a.bars)).get("bars") or [])
+                else:
+                    import probe_intraday as _am
+                    bars, _, _ = _ash_bars(_am.prefix_of(code), code, n=a.bars)
+            except (ImportError, AttributeError):
+                try:
+                    from gates.quick_strength import fetch_stock_bars
+                except ImportError:
+                    from quick_strength import fetch_stock_bars
+                bars = fetch_stock_bars(code, n=a.bars)
         res = build(code, bars, days=a.days, ma_n=a.ma, window=a.window,
                     open_px=a.open_px, trend=a.trend, dips=dips,
                     fail_loss=a.fail_loss, us=a.us)
@@ -620,7 +721,7 @@ def main():
     else:
         for res in all_out:
             render(res)
-    return 0 if all(r.get("ok") for r in all_out) else 1
+    return 0 if all(r.get("ok") and (r.get("backtest") or {}).get("ok") for r in all_out) else 1
 
 
 if __name__ == "__main__":

@@ -166,6 +166,34 @@ def test_build_includes_backtest_and_live():
     assert res["live"]["buy"] == 9.8
 
 
+def test_backtest_dip_drops_unclosed_bar():
+    """铁律18：CLI/回测引擎自身也剔除未收盘 bar，与主引擎同口径。"""
+    import datetime
+    now = datetime.datetime(2026, 12, 28, 14, 58)
+    bars = _uptrend_bars(10.0, 9.80, 10.10)
+    bars[-1]["d"] = "2026-12-28"
+    bt = backtest_dip(bars, mode="ma50", dips=(2.0,), now=now)
+    base = backtest_dip(bars[:-1], mode="ma50", dips=(2.0,), now=now)
+    assert bt["ok"] and bt["to"] == bars[-2]["d"] == base["to"]
+    assert bt["table"] == base["table"]
+
+
+def test_build_auto_split_matches_engine_caliber():
+    """★ 2026-12-28：CLI build 与主引擎同口径自动定档，不再走旧 pick_dip 深档。"""
+    from gates.dip_buy import suggest_dips_from_table, GRID_DIPS
+    bars = _uptrend_bars(10.0, 9.80, 10.10)
+    for b in bars[30:-1]:
+        b["l"] = b["o"] * 0.96
+    res = build("600801", bars, trend="ma50", open_px=10.0)
+    assert res["ok"] and res["backtest"]["ok"]
+    assert set(r["dip_pct"] for r in res["backtest"]["table"]) == set(GRID_DIPS)
+    assert res["split"]["ok"] and res["split"]["auto"] is True
+    sel = suggest_dips_from_table(res["backtest"]["table"])
+    assert [t["dip_pct"] for t in res["split"]["tranches"]] == list(sel["dips"])
+    assert all(t["buy"] == round(10.0 * (1 - t["dip_pct"] / 100.0), 3)
+               for t in res["split"]["tranches"])
+
+
 def test_build_fail_closed():
     assert build("600801", [], days=4, ma_n=5)["ok"] is False
     assert build("600801", _bars([10.0] * 10), days=4, ma_n=5)["ok"] is False
@@ -277,6 +305,12 @@ def test_suggest_dips_from_table_is_data_driven_not_hardcoded():
     assert sp["selection"]["target_win"] == 80.0
     # 显式传参仍可用（向后兼容）
     assert [t["dip_pct"] for t in split_plan(10.0, dips=(1.5, 2.0), bt=bt)["tranches"]] == [1.5, 2.0]
+    # 更深达标档全为负期望 ⇒ 只出一档，不接负期望第二笔
+    neg_deeper = [
+        {"dip_pct": 1.0, "fill_rate": 62.0, "win_rate": 84.0, "filled": 16, "avg_ret": 0.7, "worst_ret": -2.5},
+        {"dip_pct": 2.0, "fill_rate": 32.0, "win_rate": 81.0, "filled": 10, "avg_ret": -0.4, "worst_ret": -3.0},
+    ]
+    assert suggest_dips_from_table(neg_deeper)["dips"] == (1.0,)
     # fail-closed：无达标档 / 无回测数据
     assert suggest_dips_from_table(deep, target_win=95.0)["ok"] is False
     assert split_plan(10.0, bt=None)["ok"] is False
@@ -284,3 +318,22 @@ def test_suggest_dips_from_table_is_data_driven_not_hardcoded():
     bars = _bars([10.0 + 0.05 * i for i in range(80)], extra_wick=0.02)
     sd = suggest_dips(bars, mode="ma50")
     assert sd["ok"] and all(d in GRID_DIPS for d in sd["dips"])
+
+
+def test_extended_buy_plan_uses_only_observed_session_lows():
+    """★ 美股 24h 执行链接入：只认真实观测低点，未观测时段不臆造。"""
+    from gates.dip_buy import session_lows_from_quote, extended_buy_plan
+    q = {"session": "Pre-Market", "low": 176.5, "ohlc_basis": "today",
+         "extended": {"session": "Pre-Market", "low": 176.5}}
+    lows = session_lows_from_quote(q)
+    assert lows == {"premarket": 176.5}
+    assert session_lows_from_quote({"session": "Cache", "low": 100.0}) == {}
+    sp = split_plan(open_px=180.0, dips=(1.5, 2.0), weights=(0.5, 0.5))
+    ep = extended_buy_plan(sp, lows)
+    assert ep["ok"] and ep["any_filled"] is True
+    assert ep["tranches"][0]["extended"]["buy_px"] == 176.5
+    assert ep["tranches"][0]["extended"]["session"] == "premarket"
+    assert "overnight" not in ep["session_lows"]
+    # 观测低价均高于挂单价 ⇒ 不臆造成交
+    ep2 = extended_buy_plan(sp, {"premarket": 179.9})
+    assert ep2["any_filled"] is False

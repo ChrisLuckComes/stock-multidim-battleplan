@@ -683,11 +683,13 @@ def limit_touch_rate(bars, limit_px, horizon=1):
     return {"px": round(limit_px, 2), "pct": round(hits / n * 100, 1), "n": n, "horizon": horizon}
 
 
-def dip_backtest_of(bars, dips=None, mode="p1p2", fail_loss=1.0, us=False):
+def dip_backtest_of(bars, dips=None, mode="p1p2", fail_loss=1.0, us=False, now=None):
     """主引擎→低吸回测桥接（gates/dip_buy.py）。
 
     无前视（前一日双均线趋势决定当日是否允许低吸）；挂单 O×(1−d%)；
     买入到收盘亏损 >fail_loss% 算失败，其余算成功。
+    ★ 铁律18：末根日期晚于最近已完成交易日 ⇒ 盘中半日 bar，必须剔除后才能进回测，
+      否则当日未收盘 L/C 会被当成一根完整日统计（用完了也不知道）。
     fail-closed：bars 不足 / 取数失败 / 上升趋势样本为 0 ⇒ ok=False，不改任何推荐档。
     """
     if not bars or len(bars) < 35:
@@ -702,7 +704,7 @@ def dip_backtest_of(bars, dips=None, mode="p1p2", fail_loss=1.0, us=False):
     try:
         return dip_buy.backtest_dip(bars, mode=mode,
                                     dips=dips or dip_buy.DEFAULT_DIPS,
-                                    fail_loss=fail_loss, us=us)
+                                    fail_loss=fail_loss, us=us, now=now)
     except Exception as e:                      # noqa: BLE001
         return {"ok": False, "reason": "低吸回测失败：%s" % e}
 
@@ -1720,6 +1722,7 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
                 "spot": q.get("spot"), "prev_close": q.get("prev_close"),
                 "open": q.get("open"), "high": q.get("high"),
                 "low": q.get("low"), "volume": q.get("volume"),
+                "ohlc_basis": q.get("ohlc_basis"), "extended": q.get("extended"),
                 "session": q.get("session"), "as_of": q.get("as_of"),
                 "bars": bars,
             }
@@ -1903,6 +1906,18 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
             dip_plan = _dip_buy.split_plan(
                 open_px=None, bt=dip_bt,
                 stop=z.get("struct_stop"), us=is_us)
+            # ★ 美股 24h：把 Nasdaq 真实观测时段低点套到自动定档价上，
+            #   给出「盘前/夜盘更低价优先捡」的实际成交价；无观测不臆造。
+            if is_us and dip_plan and dip_plan.get("ok"):
+                _lows = _dip_buy.session_lows_from_quote(market_data)
+                _base = market_data.get("open") or _lc
+                if _lows and _base:
+                    _dp = dict(dip_plan)
+                    _dp["open"] = _base
+                    for _t in _dp.get("tranches") or []:
+                        _t["buy"] = round(_base * (1 - _t["dip_pct"] / 100.0), 3)
+                    _dp["extended"] = _dip_buy.extended_buy_plan(_dp, _lows)
+                    dip_plan = _dp
         except ImportError:
             pass
     rec = pick_recommend(odds, z, bars=bars, us=is_us, no_chase=_no_chase,

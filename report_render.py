@@ -500,6 +500,18 @@ def dip_plan_sentence(a):
             "回测分母仅常规盘日线（历史无多年24×5分钟），不虚增胜率。"
             if is_us else
             "基准＝<b>次日开盘价×(1−折价)</b>，非昨收、非MA5；实操以当日开盘价计算。")
+    ext = dp.get("extended") or {}
+    if ext.get("any_filled"):
+        hits = []
+        for t in ext.get("tranches") or []:
+            ev = t.get("extended") or {}
+            if ev.get("filled"):
+                hits.append("−%.1f%%档挂%s → %s捡到%s（省%s%%）" % (
+                    t["dip_pct"], num(t.get("buy")),
+                    ev.get("session_label") or ev.get("session"),
+                    num(ev.get("buy_px")), num(ev.get("saved_pct"))))
+        if hits:
+            tail += " <b>实时观测</b>：" + "；".join(hits) + "。"
     how = ("按本股回测自动定档（成功率≥%s%%下取成交率最高为首档，更深达标档取均值>0且成功率最高）"
            % num(sel.get("target_win"), 0) if dp.get("auto") and sel else
            "手工指定档位")

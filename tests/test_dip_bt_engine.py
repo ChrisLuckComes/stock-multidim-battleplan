@@ -38,6 +38,22 @@ def test_dip_backtest_of_fail_closed():
     assert len(bt["table"]) == 2
 
 
+def test_dip_backtest_of_excludes_unclosed_bar():
+    """铁律18：盘中半日 bar 不得混入历史回测；收盘定稿后同一根可计入。"""
+    import datetime
+    now = datetime.datetime(2026, 12, 28, 14, 58)   # 盘中（<15:05）⇒ 已完成日=12-25
+    bars = _uptrend_bars(80)
+    bars[-1]["d"] = "2026-12-28"
+    bt = BA.dip_backtest_of(bars, dips=(1.5, 2.0), mode="ma50", now=now)
+    base = BA.dip_backtest_of(bars[:-1], dips=(1.5, 2.0), mode="ma50", now=now)
+    assert bt["ok"] and bt["to"] == bars[-2]["d"] == base["to"]
+    assert bt["table"] == base["table"]
+    after = datetime.datetime(2026, 12, 28, 15, 10)  # 已定稿 ⇒ 末根合法
+    bt2 = BA.dip_backtest_of(bars, dips=(1.5, 2.0), mode="ma50", now=after)
+    assert bt2["ok"] and bt2["to"] == "2026-12-28"
+    assert bt2["table"] != bt["table"]
+
+
 def test_pick_recommend_attaches_dip_bt_and_uses_win_rate():
     bars = _uptrend_bars()
     # 让历史存在 4% 下探，使 limit_touch_rate 非零（否则两档 ar 都为 0，无法验证成功率因子）
@@ -204,3 +220,21 @@ def test_engine_dip_plan_auto_selected_and_report_label():
     txt = RR.dip_plan_sentence(a)
     assert "按本股回测自动定档" in txt
     assert "成功率≥80%" in txt
+
+
+def test_report_render_shows_24h_observed_cheapest_price():
+    a = {"meta": {"market": "US"},
+         "dip_plan": {"ok": True, "extended_hours": True,
+                      "tranches": [{"dip_pct": 1.0, "weight": 1.0,
+                                    "hist_fill_rate": 60.0, "hist_win_rate": 85.0,
+                                    "avg_ret": 0.5, "worst_ret": -2.0, "buy": 180.0}],
+                      "bt_meta": {"from": "2024-01-01", "to": "2026-12-28",
+                                  "trend_days": 100, "fail_loss": 1.0},
+                      "extended": {"ok": True, "any_filled": True,
+                                   "tranches": [{"dip_pct": 1.0, "buy": 180.0,
+                                                 "extended": {"filled": True,
+                                                              "buy_px": 176.5,
+                                                              "session_label": "盘前(04:00–09:30 ET)",
+                                                              "saved_pct": 1.94}}]}}}
+    txt = RR.dip_plan_sentence(a)
+    assert "实时观测" in txt and "176.50" in txt and "盘前" in txt
