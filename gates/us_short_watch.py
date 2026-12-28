@@ -57,7 +57,7 @@ from gates.us_utad_short import (                                  # noqa: E402
 )
 
 POOL_PATH = os.path.join(_HERE, "us_short_watchlist.json")
-DEFAULT_POOL = ["SNDK", "MU", "SKHY", "SOXX", "LITE", "AMD"]
+DEFAULT_POOL = ["SNDK", "MU", "SKHY", "SOXX", "AMD", "ANT"]
 
 
 def load_pool(path=None):
