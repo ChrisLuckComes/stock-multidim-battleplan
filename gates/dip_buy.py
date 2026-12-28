@@ -378,9 +378,12 @@ def split_plan(open_px=None, dips=None, weights=None, bt=None,
         dips, weights = selection["dips"], selection["weights"]
         auto = True
     else:
+        if not dips:
+            return {"ok": False, "reason": "无低吸档位"}
         if weights is None:
-            weights = tuple(round(1.0 / len(dips), 3) for _ in dips)
-    if len(dips) != len(weights) or abs(sum(weights) - 1.0) > 1e-6:
+            # 不先 round 到 3 位：3 档及以上 round(1/n,3) 求和会偏离 1（如 0.999）被误拒
+            weights = tuple(1.0 / len(dips) for _ in dips)
+    if len(dips) != len(weights) or abs(sum(float(w) for w in weights) - 1.0) > 1e-6:
         return {"ok": False, "reason": "dips/weights 长度不等或权重之和不为 1"}
     by_dip = {r["dip_pct"]: r for r in table}
     tranches = []
@@ -400,7 +403,9 @@ def split_plan(open_px=None, dips=None, weights=None, bt=None,
               "filled": ev.get("filled") if ev else None}
         tranches.append(tr)
     ok_bt = bool(bt and bt.get("ok"))
-    if min_win is not None and ok_bt:
+    if min_win is not None:
+        if not ok_bt:
+            return {"ok": False, "reason": "无有效个股回测数据，无法校验成功率门槛"}
         bad = [t["dip_pct"] for t in tranches
                if t["hist_win_rate"] is None or t["hist_win_rate"] < min_win]
         if bad:

@@ -202,6 +202,14 @@ def test_backtest_for_entry_and_split_plan():
         {"dip_pct": 2.0, "fill_rate": 30.0, "win_rate": 85.0}]}
     assert split_plan(10.0, dips=(1.5, 2.0), weights=(0.5, 0.5), bt=weak_bt,
                       min_win=80.0)["ok"] is False
+    # 边界回归：3档及以上不传权重时均分不得因 round(1/3,3) 求和 0.999 被误拒
+    sp3 = split_plan(10.0, dips=(1.0, 2.0, 3.0))
+    assert sp3["ok"] and len(sp3["tranches"]) == 3
+    assert all(abs(t["weight"] - 1 / 3) < 1e-6 or t["weight"] == 0.333 for t in sp3["tranches"])
+    assert split_plan(10.0, dips=())["ok"] is False
+    # min_win 必须有有效回测数据，不能跳过校验直接放行
+    assert split_plan(10.0, dips=(1.5, 2.0), weights=(0.5, 0.5),
+                      bt=None, min_win=80.0)["ok"] is False
 
 
 def test_best_extended_buy_24h_cheapest_and_fail_closed():
