@@ -261,6 +261,31 @@ def _get_account_risk(a):
         return float(a.account or 5000), float(a.risk or 1.5)
 
 
+def nearby_rebound_level(bars, anchor, lows, highs, lv=None):
+    """反抽空点 = 锚价上方最近的眼前结构。
+
+    候选只取决策当时已知的日线：摆动低点、摆动高点、昨高；MA5 仅当它落在锚价上方
+    时作为眼前参考位。取最近一档，避免把数月前、本轮下跌从未回踩的旧支撑当成反抽位。
+    """
+    cands = []
+    for _, px in lows or []:
+        if px >= anchor:
+            cands.append(float(px))
+    for _, px in highs or []:
+        if px > anchor:
+            cands.append(float(px))
+    if bars:
+        prev_high = bars[-1].get("h")
+        if prev_high is not None and float(prev_high) > anchor:
+            cands.append(float(prev_high))
+    ma5 = None if not lv else lv.get("ma5")
+    if ma5 is not None and float(ma5) > anchor:
+        cands.append(float(ma5))
+    if not cands:
+        return None
+    return min(cands)
+
+
 def plan_levels(bars, anchor, stop_atr=STRUCT_STOP_ATR, entry=None, stop=None, lv=None):
     """裸K结构位 → 空点/止损/目标。**口径唯一真源**：main 与回测共用。
 
@@ -270,7 +295,9 @@ def plan_levels(bars, anchor, stop_atr=STRUCT_STOP_ATR, entry=None, stop=None, l
     返回 dict：
       atr/lows/highs  结构位原始列表
       t1/t2           目标 = 下方最近两个摆动低点（S1/S2）
-      s_broken/r1     刚跌破的支撑(=止损参考) / 上方最近阻力
+      s_broken/r1     反抽空点(=锚上方最近眼前结构) / 上方最近摆动高点
+      s_broken_swing  刚跌破的摆动低点（诊断用；可能远离本轮反弹）
+      rebound         与 s_broken 相同，反抽空点
       broken          已跌破结构支撑 = 破位模式（否则为反抽模式）
       stop            最终止损（已过最小距离兜底）
       stop_raw        纯结构止损（未兜底）
@@ -285,12 +312,20 @@ def plan_levels(bars, anchor, stop_atr=STRUCT_STOP_ATR, entry=None, stop=None, l
     res_above = sorted([px for (_, px) in highs if px > anchor])               # 上方阻力(近→远)
     t1 = sup_below[0] if sup_below else anchor * 0.95
     t2 = sup_below[1] if len(sup_below) > 1 else t1 * 0.95
-    s_broken = sup_above[0] if sup_above else anchor * 1.03    # 破位区(止损参考/反抽阻力)
+    s_broken_swing = sup_above[0] if sup_above else None
     r1 = res_above[0] if res_above else anchor * 1.03          # 最近阻力
+    nearby = nearby_rebound_level(bars, anchor, lows, highs, lv=lv)
+    rebound = nearby
+    if rebound is None:
+        rebound = s_broken_swing
+    if rebound is None:
+        rebound = anchor * 1.03
+    # 反抽空点改钉最近眼前结构；旧摆动低点只留诊断字段。
+    s_broken = rebound
     broken = bool(sup_above) and anchor < s_broken
     t1_estimated = not sup_below
-    stop_estimated = (broken and not sup_above) or ((not broken) and not res_above)
-    stop_lvl = s_broken if broken else r1                      # 破位看破位区；反抽看阻力
+    stop_estimated = nearby is None
+    stop_lvl = rebound
     struct_stop = stop_lvl + stop_atr * atr
     # ⚑ 2026-10-10：入场价高于结构锚（如 MU 1055 > R1 1036.13）时结构腿本就失效
     #   —— 结构止损会落到入场价**下方**，旧逻辑判「入场价无效」，把「反抽得越高越划算」
@@ -311,7 +346,8 @@ def plan_levels(bars, anchor, stop_atr=STRUCT_STOP_ATR, entry=None, stop=None, l
     if entry is not None and st > entry:
         st = max(st, entry + NOISE_ATR * atr)
     return dict(lv=lv, atr=atr, lows=lows, highs=highs, t1=t1, t2=t2,
-                s_broken=s_broken, r1=r1, broken=broken,
+                s_broken=s_broken, s_broken_swing=s_broken_swing, rebound=rebound,
+                r1=r1, broken=broken,
                 stop=st, stop_raw=struct_stop, fallback=fallback,
                 levels_estimated=bool(t1_estimated or stop_estimated))
 
@@ -372,6 +408,7 @@ def main():
     _lows, _highs = _p["lows"], _p["highs"]
     t1, t2 = _p["t1"], _p["t2"]
     S_broken, R1, broken = _p["s_broken"], _p["r1"], _p["broken"]
+    rebound = _p.get("rebound", S_broken)
     stop, _fallback = _p["stop"], _p["fallback"]
     t1_lbl, t2_lbl = "S1", "S2"
     account, risk_pct = _get_account_risk(a)
@@ -456,9 +493,9 @@ def main():
     _cands = []
     if broken:
         _cands.append(("破位延续空", anchor, _cs(anchor)))
-        _cands.append((f"反抽S_broken({S_broken:.2f})不过空", S_broken, _cs(S_broken)))
+        _cands.append((f"反抽阻力({rebound:.2f})不过空", rebound, _cs(rebound)))
     else:
-        _cands.append((f"反抽R1({R1:.2f})不过空", R1, _cs(R1)))
+        _cands.append((f"反抽阻力({rebound:.2f})不过空", rebound, _cs(rebound)))
     # 主 RR / 门槛 / 临界表一律 T1 口径；T2/R2 同源展示，不得用远目标凑过 1.5R。
     # 改前候选把「目标」写成 T2、RR 却按 T1 算，展示与门槛不是同一个价。
     for name, e, cs in _cands:
@@ -581,7 +618,7 @@ def main():
         try:
             eb, _, em = R.bars_from_us(etf_code)
             etf_ref = eb[-1]["c"]
-            _ep = S_broken if broken else R1
+            _ep = rebound
             rows = [("空点", _ep), ("止损", stop),
                     (f"T1({t1_lbl})", t1), (f"T2({t2_lbl})", t2)]
             print(f"  {etf_code}  昨收 {etf_ref:.4g}  系数 {lev}x"
