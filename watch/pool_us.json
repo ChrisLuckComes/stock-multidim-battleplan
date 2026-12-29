@@ -475,6 +475,13 @@
       "theme": "企业差旅·费用管理(T&E)",
       "pos": null,
       "flag": "2026-12-28 用户指令入池。回踩 EMA9 拉起。corporate travel/expense T&E platform; watch。观察，不构成持仓。"
+    },
+    {
+      "sym": "XMTR",
+      "name": "Xometry",
+      "theme": "定制制造平台·3D打印/CNC",
+      "pos": null,
+      "flag": "2026-12-29 用户指令入池。观察，不构成持仓。"
     }
   ],
   "watch": [],
