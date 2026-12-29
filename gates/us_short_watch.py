@@ -71,8 +71,8 @@ def load_pool(path=None):
     return filter_short_watch(DEFAULT_POOL)
 
 
-def _bounce_rejected(last, cands):
-    """反抽必须先摸到价、再收回去。只摸到不算拒绝。没有反抽候选时返回 None。"""
+def _bounce_rejected(last, cands, zone_low=None, zone_high=None):
+    """反抽必须先摸到入场区、再收回去。只摸到不算拒绝。没有反抽候选时返回 None。"""
     if not last:
         return None
     high = last.get("h")
@@ -80,11 +80,15 @@ def _bounce_rejected(last, cands):
     if high is None or close is None:
         return None
     saw = False
+    touch = zone_low
+    reject_below = zone_high
     for name, entry, _stop in cands or []:
         if "反抽" not in str(name) or entry is None:
             continue
         saw = True
-        if float(high) + 1e-9 >= float(entry) and float(close) < float(entry) - 1e-9:
+        lvl_touch = float(touch) if touch is not None else float(entry)
+        lvl_reject = float(reject_below) if reject_below is not None else float(entry)
+        if float(high) + 1e-9 >= lvl_touch and float(close) < lvl_reject - 1e-9:
             return True
     if saw:
         return False
@@ -119,11 +123,17 @@ def one_card(sym, pairs, allow_night=True):
     atr = pl["atr"]
     main_cands = []
     rebound = pl.get("rebound", pl["s_broken"])
+    zone_low = pl.get("zone_low")
+    zone_high = pl.get("zone_high", rebound)
+    zone_valid = bool(pl.get("zone_valid"))
+    bounce_stop = pl["stop"]
+    if bounce_stop is None or bounce_stop <= rebound:
+        bounce_stop = rebound + STRUCT_STOP_ATR * atr
     if pl["broken"]:
         main_cands.append(("破位延续空", anchor, pl["stop"]))
-        main_cands.append(("反抽阻力不过空", rebound, pl["stop"]))
+        main_cands.append(("反抽阻力不过空", rebound, bounce_stop))
     else:
-        main_cands.append(("反抽阻力不过空", rebound, pl["stop"]))
+        main_cands.append(("反抽阻力不过空", rebound, bounce_stop))
     rr_ladder = []
     t1, t2 = pl["t1"], pl["t2"]
     for rr in (3.0, 2.5, 2.0, 1.5, 1.0):
@@ -191,8 +201,14 @@ def one_card(sym, pairs, allow_night=True):
         "sig_age": sig_age,
         "mode": "破位结构空" if pl["broken"] else "反抽结构空",
         # 主 RR / 门槛 / 临界表一律 T1 口径；T2/R2 同源展示，不得用远目标凑过 1.5R。
-        "main_cands": [dict(name=n, **short_objectives(e, cs, t1, t2))
-                        for (n, e, cs) in main_cands],
+        "main_cands": [
+            dict(name=n, **short_objectives(e, cs, t1, t2),
+                 **({"zone_low": zone_low, "zone_high": zone_high,
+                     "zone_valid": zone_valid} if "反抽" in n else {}))
+            for (n, e, cs) in main_cands
+        ],
+        "zone_low": zone_low, "zone_high": zone_high, "zone_valid": zone_valid,
+        "rebound": rebound,
         "rr_ladder": rr_ladder,
         "s_broken": pl["s_broken"], "r1": pl["r1"], "t1": pl["t1"], "t2": pl["t2"],
         "atr": atr,
@@ -206,7 +222,8 @@ def one_card(sym, pairs, allow_night=True):
         "ctx_grade": grade, "ctx_score": score,
         "ctx_alive": bool((ctx or {}).get("alive")),
         "levels_estimated": bool(pl.get("levels_estimated")),
-        "bounce_rejected": _bounce_rejected(last, main_cands),
+        "bounce_rejected": _bounce_rejected(
+            last, main_cands, zone_low=zone_low, zone_high=zone_high),
         "signal": None, "etf": None,
     }
     if sig:
@@ -335,9 +352,15 @@ def _verdict(c):
     # 硬约束③：结构空点可挂口径 —— RR≥1.5，或反抽接近 1.5，或 RR≥0.80 且正股到 T1≥3%。
     # 2026-11-18：提高容错；两倍杠杆不把 RR 乘 2。不得用 T2 凑。
     cands = c.get("main_cands") or []
+    for x in cands:
+        if "反抽" in str(x.get("name") or ""):
+            x["zone_low"] = c.get("zone_low")
+            x["zone_high"] = c.get("zone_high")
+            x["zone_valid"] = c.get("zone_valid")
     ok_cands = [x for x in cands
                 if short_hang_rr_ok(x.get("rr"), name=x.get("name"),
-                                    entry=x.get("entry"), t1=x.get("target1") or x.get("t1"))]
+                                    entry=x.get("entry"), t1=x.get("target1") or x.get("t1"))
+                and not ("反抽" in str(x.get("name") or "") and c.get("zone_valid") is False)]
     if not ok_cands:
         rrs = [x["rr"] for x in cands if x.get("rr") is not None]
         best_rr = max(rrs) if rrs else 0.0
@@ -377,7 +400,10 @@ def _verdict(c):
         if e is None or close is None:
             continue
         has_entry = True
-        if close + 1e-9 >= e:
+        trigger = e
+        if "反抽" in str(x.get("name") or "") and x.get("zone_low") is not None:
+            trigger = x.get("zone_low")
+        if close + 1e-9 >= trigger:
             at_gate = True
             break
     if not has_entry:
@@ -435,8 +461,11 @@ def _fmt_etf_cand(cd, e, ref, er, lev, t1_und=None, t2_und=None):
     if not e.get("code"):
         t1s = "—" if t1 is None else ("%.2f" % t1)
         t2s = "—" if t2 is None else ("%.2f" % t2)
-        return ("%s 买%.2f 止损%.2f T1 %s/R1 %s  T2 %s/R2 %s%s" % (
+        line = ("%s 买%.2f 止损%.2f T1 %s/R1 %s  T2 %s/R2 %s%s" % (
             cd["name"], e_u, s_u, t1s, rr(r1), t2s, rr(r2), wall))
+        if cd.get("zone_low") is not None and cd.get("zone_high") is not None:
+            line += "｜入场区 %.2f~%.2f" % (cd["zone_low"], cd["zone_high"])
+        return line
     b = etf_from_underlying(e_u, ref, er, lev)
     s = etf_from_underlying(s_u, ref, er, lev)
     t1e = etf_from_underlying(t1, ref, er, lev) if t1 is not None else None
@@ -445,6 +474,12 @@ def _fmt_etf_cand(cd, e, ref, er, lev, t1_und=None, t2_und=None):
         return "—" if v is None else ("%.4g" % v)
     st = ("%s 买%.4g 止损%.4g T1 %s/R1 %s  T2 %s/R2 %s%s｜正股%.2f/%.2f" % (
         cd["name"], b, s, etf_px(t1e), rr(r1), etf_px(t2e), rr(r2), wall, e_u, s_u))
+    zlo, zhi = cd.get("zone_low"), cd.get("zone_high")
+    if zlo is not None and zhi is not None:
+        ez_hi = etf_from_underlying(zhi, ref, er, lev)
+        ez_lo = etf_from_underlying(zlo, ref, er, lev)
+        st += "｜正股区 %.2f~%.2f ETF区 %.4g~%.4g" % (
+            zlo, zhi, min(ez_hi, ez_lo), max(ez_hi, ez_lo))
     return st
 
 
@@ -457,6 +492,10 @@ def _hang_gate_px(c):
         entry = cd.get("entry")
         name = cd.get("name")
         if short_hang_rr_ok(cd.get("rr"), name=name, entry=entry, t1=t1):
+            if "反抽" in str(name or "") and cd.get("zone_low") is not None:
+                return cd.get("zone_low")
+            if "反抽" in str(name or "") and c.get("zone_low") is not None:
+                return c.get("zone_low")
             return entry if entry is not None else short_hang_entry_gate(t1, stop, name=name)
         g = short_hang_entry_gate(t1, stop, name=name)
         if g is not None:
