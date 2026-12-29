@@ -38,11 +38,15 @@ from datetime import datetime
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+_GATES = os.path.join(HERE, "gates")
+if _GATES not in sys.path:
+    sys.path.insert(0, _GATES)
 
 import rule123 as R                                  # noqa: E402
 from levels import NOISE_ATR, levels_from_bars             # noqa: E402
-from us_short import (STRUCT_STOP_ATR, load_reverse_etf,   # noqa: E402
-                      plan_levels, rr_ratio)
+from us_short import (STRUCT_STOP_ATR, ZONE_ATR, load_reverse_etf,   # noqa: E402
+                      plan_levels, rr_ratio, conservative_zone_fill,
+                      point_rebound_fill, zone_stop, short_hang_rr_ok)
 
 OUT_DIR = os.path.join(HERE, "out_us")
 DEFAULT_SYMBOLS = ["MU", "SNDK", "SKHY", "SOXX"]
@@ -184,6 +188,8 @@ def build_setup(sym, stop_atr=STRUCT_STOP_ATR):
         "broken": pl["broken"],
         "stop_lvl": rebound,
         "stop": rebound + stop_atr * pl["atr"],
+        "zone_low": pl.get("zone_low"), "zone_high": pl.get("zone_high", rebound),
+        "zone_valid": bool(pl.get("zone_valid")),
         "n_lows": len(pl["lows"]), "n_highs": len(pl["highs"]),
     }
 
@@ -234,27 +240,35 @@ def replay(setup, series, session="all"):
     #    ⚑ 语义校正：若开盘价就在该位上方，那是「从上方跌破」= 追空，不是反抽。
     #      原实现会把盘前高位直接当反抽，语义失真（MU 2026-10-09 实测入场 07:38
     #      实为破位追空）。此处显式区分，避免把追空包装成反抽。
-    lvl_b = s_broken if setup["broken"] else r1
-    if open_px >= lvl_b:
+    zlo = setup.get("zone_low")
+    zhi = setup.get("zone_high") or s_broken
+    zone_ok = bool(setup.get("zone_valid")) and zlo is not None and zhi is not None
+    if not zone_ok:
         out["B_反抽不过空"] = {"triggered": False,
-                              "note": f"开盘价 {open_px:.2f} 已在 {lvl_b:.2f} 上方 → "
+                              "note": "反抽入场区无效（可挂门槛已越过结构上沿）"}
+    elif open_px > zhi:
+        out["B_反抽不过空"] = {"triggered": False,
+                              "note": f"开盘价 {open_px:.2f} 已在入场区上沿 {zhi:.2f} 上方 → "
                                       f"属破位追空（见 A/C/D 档），非反抽，不适用"}
     else:
         idx_b = None
-        seen_above = False
-        for i, (m, p) in enumerate(seq):
-            if p >= lvl_b:
-                seen_above = True
-            elif seen_above and p < lvl_b:
-                idx_b = i
-                break
+        fill_b = None
+        if zlo - 1e-12 <= open_px <= zhi + 1e-12:
+            idx_b = 0
+            fill_b = open_px
+        else:
+            for i, (_m, p) in enumerate(seq):
+                if p + 1e-12 >= zlo:
+                    idx_b = i
+                    fill_b = zlo
+                    break
         if idx_b is None:
             out["B_反抽不过空"] = {"triggered": False,
-                                  "note": f"未出现「反抽站上 {lvl_b:.2f} 再掉下」的形态"
+                                  "note": f"未进入反抽入场区 [{zlo:.2f}, {zhi:.2f}]"
                                           f"（最高 {max(p for _m, p in seq):.2f}）"}
         else:
-            out["B_反抽不过空"] = _run(seq, idx_b, lvl_b,
-                                      _se(lvl_b, lvl_b + STRUCT_STOP_ATR * atr), t1, t2, "T2")
+            stop_b = zone_stop(zhi, atr, STRUCT_STOP_ATR, entry=fill_b)
+            out["B_反抽不过空"] = _run(seq, idx_b, fill_b, stop_b, t1, t2, "T2")
 
     # ── 档 C：盘中跌破最近结构支撑空（老结构位，可能很远 → 常不触发）
     idx_c = None
@@ -398,7 +412,16 @@ def main():
                     help="对照实际入场价，如 --actual MU 1055")
     ap.add_argument("--json", action="store_true", help="同时落 json 到 out_us/")
     ap.add_argument("--html", action="store_true", help="渲染 HTML 回测报告到 out_us/")
+    ap.add_argument("--daily-compare", action="store_true",
+                    help="多日日线对照：单点 rebound vs 入场区，无未来函数")
+    ap.add_argument("--start", default="2026-06-29")
+    ap.add_argument("--end", default="2026-12-29")
+    ap.add_argument("--replay-mu", action="store_true",
+                    help="打印 MU 2026-12-17 至 2026-12-29 逐日入场区回放")
     a = ap.parse_args()
+    if a.daily_compare or a.replay_mu:
+        run_daily_compare(a)
+        return
 
     pairs = load_reverse_etf()
     rows = []
@@ -626,6 +649,222 @@ def render_html(rows, a):
     with open(p, "w", encoding="utf-8") as f:
         f.write("".join(parts))
     return p
+
+
+# ─────────────────────── 多日日线对照（单点 vs 入场区） ───────────────────────
+DAILY_POOL = ["SNDK", "MU", "SKHY", "SOXX", "AMD", "ANT"]
+DAILY_COST = 0.0005
+DAILY_HOLD = 3
+CACHE_DIR = os.path.join(HERE, "data", "cache")
+
+
+def _yahoo_bars_1y(sym):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    path = os.path.join(CACHE_DIR, "us_short_bt_%s_1y.json" % sym.upper())
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            payload = json.load(f)
+        bars = payload.get("bars") or []
+        if bars:
+            return bars
+    bars, _spot = R.bars_from_yahoo(sym, range_="1y")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"symbol": sym.upper(), "bars": bars}, f)
+    return bars
+
+
+def _daily_exit(bars, i, stop, t1, hold=DAILY_HOLD):
+    last = min(len(bars) - 1, i + hold - 1)
+    for j in range(i, last + 1):
+        b = bars[j]
+        if b["h"] + 1e-12 >= stop:
+            return stop, j, "stop"
+        if b["l"] - 1e-12 <= t1:
+            return t1, j, "t1"
+    return bars[last]["c"], last, "time"
+
+
+def _summarize_trades(trades):
+    n = len(trades)
+    if not n:
+        return dict(fills=0, win_rate=0.0, avg_rr=0.0, avg_ret=0.0,
+                    total_ret=0.0, profit_factor=0.0, max_dd=0.0)
+    wins = [t for t in trades if t["ret"] > 0]
+    gp = sum(t["ret"] for t in trades if t["ret"] > 0)
+    gl = -sum(t["ret"] for t in trades if t["ret"] < 0)
+    eq = peak = 0.0
+    mdd = 0.0
+    for t in trades:
+        eq += t["ret"]
+        peak = max(peak, eq)
+        mdd = min(mdd, eq - peak)
+    pf = (gp / gl) if gl > 0 else (float("inf") if gp > 0 else 0.0)
+    return dict(
+        fills=n,
+        win_rate=len(wins) / n,
+        avg_rr=sum((t["rr"] or 0.0) for t in trades) / n,
+        avg_ret=sum(t["ret"] for t in trades) / n,
+        total_ret=sum(t["ret"] for t in trades),
+        profit_factor=pf,
+        max_dd=mdd,
+    )
+
+
+def run_daily_mode(bars, start, end, mode="point", k=ZONE_ATR, stop_atr=STRUCT_STOP_ATR):
+    """无未来函数日线回放。mode=point 用单点 rebound；mode=zone 用入场区保守成交。"""
+    trades = []
+    busy_until = -1
+    for i, b in enumerate(bars):
+        d = str(b["d"])[:10]
+        if d < start or d > end or i < 21 or i <= busy_until:
+            continue
+        prior = bars[:i]
+        anchor = prior[-1]["c"]
+        try:
+            pl = plan_levels(prior, anchor, stop_atr)
+        except Exception:
+            continue
+        t1 = pl["t1"]
+        atr = pl["atr"]
+        rebound = pl["rebound"]
+        if mode == "point":
+            stop = rebound + stop_atr * atr
+            rr = rr_ratio(rebound, t1, stop)
+            if not short_hang_rr_ok(rr, name="反抽阻力不过空", entry=rebound, t1=t1):
+                continue
+            fill = point_rebound_fill(b["o"], b["h"], rebound)
+            if fill is None:
+                continue
+        else:
+            zlo, zhi = pl.get("zone_low"), pl.get("zone_high")
+            if not pl.get("zone_valid") or zlo is None or zhi is None:
+                continue
+            fill = conservative_zone_fill(b["o"], b["h"], zlo, zhi)
+            if fill is None:
+                continue
+            stop = zone_stop(zhi, atr, stop_atr, entry=fill)
+            if stop is None or not (stop > fill > t1):
+                continue
+            rr = rr_ratio(fill, t1, stop)
+            if not short_hang_rr_ok(rr, name="反抽阻力不过空", entry=fill, t1=t1):
+                continue
+        exit_px, j, why = _daily_exit(bars, i, stop, t1)
+        ret = (fill - exit_px) / fill - 2.0 * DAILY_COST
+        trades.append({
+            "d": d, "fill": fill, "stop": stop, "t1": t1,
+            "exit": exit_px, "why": why, "ret": ret, "rr": rr,
+            "exit_d": str(bars[j]["d"])[:10],
+            "o": b["o"], "h": b["h"], "l": b["l"], "c": b["c"],
+            "zone_low": pl.get("zone_low"), "zone_high": pl.get("zone_high"),
+            "rebound": rebound, "anchor": anchor,
+        })
+        busy_until = j
+    return trades
+
+
+def mu_day_replay(bars, start="2026-12-17", end="2026-12-29"):
+    rows = []
+    for i, b in enumerate(bars):
+        d = str(b["d"])[:10]
+        if d < start or d > end or i < 21:
+            continue
+        prior = bars[:i]
+        anchor = prior[-1]["c"]
+        pl = plan_levels(prior, anchor, STRUCT_STOP_ATR)
+        zlo, zhi = pl.get("zone_low"), pl.get("zone_high")
+        fill = None
+        stop = None
+        outcome = "未成交"
+        ret = None
+        if pl.get("zone_valid") and zlo is not None and zhi is not None:
+            fill = conservative_zone_fill(b["o"], b["h"], zlo, zhi)
+            if fill is not None:
+                stop = zone_stop(zhi, pl["atr"], STRUCT_STOP_ATR, entry=fill)
+                rr = rr_ratio(fill, pl["t1"], stop)
+                if stop is None or not short_hang_rr_ok(
+                        rr, name="反抽阻力不过空", entry=fill, t1=pl["t1"]):
+                    fill = None
+                    outcome = "触及但可挂口径不足"
+                else:
+                    exit_px, _j, why = _daily_exit(bars, i, stop, pl["t1"])
+                    ret = (fill - exit_px) / fill - 2.0 * DAILY_COST
+                    outcome = "%s %.2f 收益 %+.2f%%" % (why, exit_px, ret * 100.0)
+        rows.append({
+            "d": d, "anchor": anchor, "zone_low": zlo, "zone_high": zhi,
+            "zone_valid": bool(pl.get("zone_valid")),
+            "stop": stop if stop is not None else (
+                (zhi + STRUCT_STOP_ATR * pl["atr"]) if zhi is not None else None),
+            "t1": pl["t1"], "o": b["o"], "h": b["h"], "l": b["l"], "c": b["c"],
+            "filled": fill is not None, "fill": fill, "outcome": outcome, "ret": ret,
+            "rebound": pl["rebound"],
+        })
+    return rows
+
+
+def _print_summary(title, stats):
+    pf = stats["profit_factor"]
+    pf_s = "inf" if pf == float("inf") else "%.3f" % pf
+    print("%s  成交 %d  胜率 %.1f%%  平均计划RR %.2f  平均收益 %+.2f%%  "
+          "合计收益 %+.2f%%  利润因子 %s  最大回撤 %.2f%%"
+          % (title, stats["fills"], stats["win_rate"] * 100.0, stats["avg_rr"],
+             stats["avg_ret"] * 100.0, stats["total_ret"] * 100.0, pf_s,
+             stats["max_dd"] * 100.0))
+
+
+def run_daily_compare(a):
+    start, end = a.start, a.end
+    if a.symbols == DEFAULT_SYMBOLS:
+        symbols = list(DAILY_POOL)
+    else:
+        symbols = [s.upper() for s in (a.symbols or DAILY_POOL)]
+    print("=" * 88)
+    print("美股反抽空 · 单点 vs 入场区 · %s ~ %s" % (start, end))
+    print("口径：昨收锚 / 0.30×ATR 止损 / T1 / 最多 3 日 / 单边 5bp / 同日先止损")
+    print("入场区宽度 %.2f×ATR；保守成交=开盘已在区内用开盘价，否则摸到下沿按 zone_low"
+          % ZONE_ATR)
+    print("=" * 88)
+    base_all, zone_all = [], []
+    mu_bars = None
+    for sym in symbols:
+        try:
+            bars = _yahoo_bars_1y(sym)
+        except Exception as e:
+            print("[%s] 取数失败：%s: %s" % (sym, type(e).__name__, e))
+            continue
+        if sym == "MU":
+            mu_bars = bars
+        bt = run_daily_mode(bars, start, end, mode="point")
+        zt = run_daily_mode(bars, start, end, mode="zone")
+        for t in bt:
+            t["sym"] = sym
+        for t in zt:
+            t["sym"] = sym
+        base_all.extend(bt)
+        zone_all.extend(zt)
+        print()
+        print("── %s ──" % sym)
+        _print_summary("  单点", _summarize_trades(bt))
+        _print_summary("  入场区", _summarize_trades(zt))
+    base_all.sort(key=lambda t: (t["d"], t.get("sym") or ""))
+    zone_all.sort(key=lambda t: (t["d"], t.get("sym") or ""))
+    print()
+    print("── 观察池合计 ──")
+    _print_summary("  单点", _summarize_trades(base_all))
+    _print_summary("  入场区", _summarize_trades(zone_all))
+    if a.replay_mu or "MU" in symbols:
+        print()
+        print("── MU 逐日回放 2026-12-17 ~ 2026-12-29 ──")
+        bars = mu_bars or _yahoo_bars_1y("MU")
+        print("日期        昨收    区下沿   区上沿    止损     T1     开     高     低     收   成交  成交价  结果")
+        def px(v):
+            return "   —  " if v is None else "%7.2f" % v
+        for r in mu_day_replay(bars):
+            print("%s %s %s %s %s %s %s %s %s %s  %s  %s  %s"
+                  % (r["d"], px(r["anchor"]), px(r["zone_low"]), px(r["zone_high"]),
+                     px(r["stop"]), px(r["t1"]), px(r["o"]), px(r["h"]),
+                     px(r["l"]), px(r["c"]),
+                     "是" if r["filled"] else "否",
+                     px(r["fill"]), r["outcome"]))
 
 
 if __name__ == "__main__":

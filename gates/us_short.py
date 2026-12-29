@@ -132,6 +132,9 @@ def load_reverse_etf(path=None, refresh=False):
 #   又不被扫；SOXX/MU 若在「首次触及」时进场会被后续反抽扫掉 —— **晚一步确认反而更稳**。
 #   ⇒ 仍需多日回测（对比 0.25/0.30/0.50 的合格数与扫损率）才能定死，当前 0.30 为待验证默认值。
 STRUCT_STOP_ATR = 0.30
+# 反抽空入场区宽度：上沿=近处结构 rebound，下沿再向下 0.25×ATR。
+# 0.20~0.30 网格里 0.25 的合计收益/利润因子最好，且与 NOISE_ATR 同宽。
+ZONE_ATR = 0.25
 
 
 # ────────────────────────────── 纯函数（回归覆盖） ──────────────────────────────
@@ -156,35 +159,145 @@ def underlying_from_etf(etf_px, und_ref, etf_ref, lev):
     return und_ref * (1.0 - (etf_px / etf_ref - 1.0) / lev)
 
 
-def leg_hang_status(name, entry, stop, t1, rr1, live):
+def rebound_entry_zone(zone_high, atr, t1, stop, k=None):
+    """反抽空入场区 [zone_low, zone_high]。
+
+    zone_high = 近处结构反抽位。
+    zone_low = max(zone_high - k×ATR, T1 可挂门槛价)。
+    门槛价来自 short_hang_entry_gate，避免把已经跌穿赔率的价格算进可空区。
+    zone_low > zone_high 时无有效区。
+    """
+    k = ZONE_ATR if k is None else float(k)
+    out = {
+        "zone_high": zone_high,
+        "zone_low": None,
+        "zone_valid": False,
+        "zone_k": k,
+        "hang_gate": None,
+        "elastic_low": None,
+    }
+    if zone_high is None or atr is None or t1 is None or stop is None:
+        return out
+    try:
+        zone_high = float(zone_high)
+        atr = float(atr)
+        t1 = float(t1)
+        stop = float(stop)
+    except (TypeError, ValueError):
+        return out
+    if atr <= 0 or stop <= zone_high or t1 >= zone_high:
+        return out
+    elastic = zone_high - k * atr
+    gate = short_hang_entry_gate(t1, stop, is_bounce=True)
+    out["elastic_low"] = elastic
+    out["hang_gate"] = gate
+    zone_low = elastic
+    if gate is not None:
+        zone_low = max(zone_low, float(gate))
+    out["zone_low"] = zone_low
+    if zone_low > zone_high + 1e-12:
+        return out
+    if not (t1 < zone_low < stop):
+        return out
+    out["zone_valid"] = True
+    return out
+
+
+def in_rebound_zone(live, zone_low, zone_high=None):
+    """现价是否已进入反抽空区。高于上沿仍算到位，低于下沿才是等到位。"""
+    if live is None or zone_low is None:
+        return False
+    return float(live) + 1e-9 >= float(zone_low)
+
+
+def conservative_zone_fill(open_px, high_px, zone_low, zone_high):
+    """日线保守成交：开盘已在区内按开盘价；否则从下方摸到下沿按 zone_low。
+
+    开盘已高于上沿视为跳空越过结构，不当反抽成交。
+    """
+    if None in (open_px, high_px, zone_low, zone_high):
+        return None
+    o, h = float(open_px), float(high_px)
+    zlo, zhi = float(zone_low), float(zone_high)
+    if zlo > zhi + 1e-12:
+        return None
+    if o > zhi + 1e-12:
+        return None
+    if zlo - 1e-12 <= o <= zhi + 1e-12:
+        return o
+    if o < zlo - 1e-12 and h + 1e-12 >= zlo:
+        return zlo
+    return None
+
+
+def point_rebound_fill(open_px, high_px, rebound):
+    """单点反抽成交：开盘在结构下、最高价触及后按 rebound 成交。"""
+    if None in (open_px, high_px, rebound):
+        return None
+    o, h, lvl = float(open_px), float(high_px), float(rebound)
+    if o < lvl - 1e-12 and h + 1e-12 >= lvl:
+        return lvl
+    return None
+
+
+def zone_stop(zone_high, atr, stop_atr=STRUCT_STOP_ATR, entry=None):
+    """止损钉在 zone_high 上方；实际入场再受 NOISE_ATR 下限约束。"""
+    if zone_high is None or atr is None:
+        return None
+    st = float(zone_high) + float(stop_atr) * float(atr)
+    if entry is not None and st > float(entry):
+        st = max(st, float(entry) + NOISE_ATR * float(atr))
+    return st
+
+
+def leg_hang_status(name, entry, stop, t1, rr1, live, zone_low=None, zone_high=None,
+                    zone_valid=None):
     """条件计划状态：条件可挂 / 等到位 / 不挂。
 
     可挂：RR>=1.5；或反抽空 RR 接近 1.5；或 RR>=0.80 且正股到 T1 至少 3%
-    （两倍反向 ETF 大约 6%）。入场用结构位，不再要求必须爬到 1.5 临界价。
+    （两倍反向 ETF 大约 6%）。反抽空优先看入场区下沿，不再要求必须碰到单点结构。
     不得用 T2 凑过门槛。两倍杠杆不把 RR 乘 2。
     """
     is_bounce = is_short_bounce_leg(name)
     gate = short_hang_entry_gate(t1, stop, is_bounce=is_bounce)
     reasons = []
     rr_s = "—" if rr1 is None else f"{rr1:.2f}"
-    if not short_hang_rr_ok(rr1, is_bounce=is_bounce, entry=entry, t1=t1):
+    wait_px = entry
+    if is_bounce and zone_low is not None:
+        wait_px = zone_low
+    if is_bounce and zone_valid is False:
+        reasons.append("反抽入场区无效（下沿高于上沿，或可挂门槛已越过结构）")
+        return "不挂", reasons, gate
+    eval_entry = entry
+    eval_rr = rr1
+    if (is_bounce and live is not None and zone_low is not None
+            and in_rebound_zone(live, zone_low, zone_high)
+            and stop is not None and t1 is not None and live < stop):
+        live_rr = rr_ratio(live, t1, stop)
+        if live_rr is not None:
+            eval_entry = live
+            eval_rr = live_rr
+            rr_s = f"{live_rr:.2f}"
+    if not short_hang_rr_ok(eval_rr, is_bounce=is_bounce, entry=eval_entry, t1=t1):
         reasons.append(f"RR1 {rr_s} 未达可挂口径（只用T1，不用T2凑）")
         if gate is not None and live is not None and gate > live + 1e-9 and (stop is None or gate < stop):
             pct = (gate / live - 1) * 100
             reasons.append(f"锚未到可挂入场 {gate:.2f}，需反抽 {pct:+.1f}%")
             return "等到位", reasons, gate
         return "不挂", reasons, gate
-    if is_bounce and live is not None and entry is not None and live + 1e-9 < entry:
-        pct = (entry / live - 1) * 100
-        reasons.append(f"锚未到反抽入场，需反抽 {pct:+.1f}%")
-        return "等到位", reasons, entry
-    move = short_t1_move_pct(entry, t1)
+    if is_bounce and live is not None and wait_px is not None and live + 1e-9 < wait_px:
+        pct = (wait_px / live - 1) * 100
+        reasons.append(f"锚未到反抽入场区下沿 {wait_px:.2f}，需反抽 {pct:+.1f}%")
+        return "等到位", reasons, wait_px
+    move = short_t1_move_pct(eval_entry, t1)
     notes = []
-    if rr1 is not None and rr1 + 1e-9 < MIN_RR:
+    if eval_rr is not None and eval_rr + 1e-9 < MIN_RR:
         if is_bounce:
             notes.append("接近 1.5，放宽可挂")
         if move is not None and move + 1e-9 >= SHORT_T1_MOVE_MIN:
             notes.append(f"正股到 T1 {move*100:.1f}%（两倍 ETF 约 {move*200:.0f}%）")
+    if is_bounce and zone_low is not None and zone_high is not None:
+        notes.append(f"入场区 {zone_low:.2f}~{zone_high:.2f}")
     note = ("（" + "；".join(notes) + "）") if notes else ""
     reasons.append(f"T1 口径可挂{note}（条件计划，非已确认触发）")
     return "条件可挂", reasons, gate
@@ -210,7 +323,12 @@ def format_short_objectives(name, obj, near_wall=None):
         return "—" if v is None else f"{v:.2f}"
     wall = ("｜近墙 %s 为途中障碍，不是自动止盈" % px(near_wall)
             if near_wall is not None else "｜近墙为途中障碍，不是自动止盈")
-    return (f"{name}: 入场 {px(obj.get('entry'))}  止损 {px(obj.get('stop'))}  "
+    zone = ""
+    if obj.get("zone_low") is not None and obj.get("zone_high") is not None:
+        zone = f"  入场区 {px(obj.get('zone_low'))}~{px(obj.get('zone_high'))}"
+        if obj.get("zone_valid") is False:
+            zone += "（无效）"
+    return (f"{name}: 入场 {px(obj.get('entry'))}{zone}  止损 {px(obj.get('stop'))}  "
             f"T1 {px(obj.get('target1'))}/R1 {rr(obj.get('rr1'))}  "
             f"T2 {px(obj.get('target2'))}/R2 {rr(obj.get('rr2'))}{wall}")
 
@@ -297,7 +415,9 @@ def plan_levels(bars, anchor, stop_atr=STRUCT_STOP_ATR, entry=None, stop=None, l
       t1/t2           目标 = 下方最近两个摆动低点（S1/S2）
       s_broken/r1     反抽空点(=锚上方最近眼前结构) / 上方最近摆动高点
       s_broken_swing  刚跌破的摆动低点（诊断用；可能远离本轮反弹）
-      rebound         与 s_broken 相同，反抽空点
+      rebound         与 s_broken 相同，反抽空点上沿
+      zone_low/high   反抽空入场区；zone_high=rebound
+      zone_valid      下沿不高于上沿，且下沿仍满足 T1 可挂门槛
       broken          已跌破结构支撑 = 破位模式（否则为反抽模式）
       stop            最终止损（已过最小距离兜底）
       stop_raw        纯结构止损（未兜底）
@@ -345,10 +465,14 @@ def plan_levels(bars, anchor, stop_atr=STRUCT_STOP_ATR, entry=None, stop=None, l
     #   MU 1550）是无效档，兜底会把它错判成有效 —— 必须保留无效。
     if entry is not None and st > entry:
         st = max(st, entry + NOISE_ATR * atr)
+    zone = rebound_entry_zone(rebound, atr, t1, struct_stop)
     return dict(lv=lv, atr=atr, lows=lows, highs=highs, t1=t1, t2=t2,
                 s_broken=s_broken, s_broken_swing=s_broken_swing, rebound=rebound,
                 r1=r1, broken=broken,
                 stop=st, stop_raw=struct_stop, fallback=fallback,
+                zone_low=zone["zone_low"], zone_high=zone["zone_high"],
+                zone_valid=zone["zone_valid"], zone_k=zone["zone_k"],
+                hang_gate=zone["hang_gate"],
                 levels_estimated=bool(t1_estimated or stop_estimated))
 
 
@@ -409,6 +533,8 @@ def main():
     t1, t2 = _p["t1"], _p["t2"]
     S_broken, R1, broken = _p["s_broken"], _p["r1"], _p["broken"]
     rebound = _p.get("rebound", S_broken)
+    zone_low, zone_high = _p.get("zone_low"), _p.get("zone_high", rebound)
+    zone_valid = bool(_p.get("zone_valid"))
     stop, _fallback = _p["stop"], _p["fallback"]
     t1_lbl, t2_lbl = "S1", "S2"
     account, risk_pct = _get_account_risk(a)
@@ -493,18 +619,35 @@ def main():
     _cands = []
     if broken:
         _cands.append(("破位延续空", anchor, _cs(anchor)))
-        _cands.append((f"反抽阻力({rebound:.2f})不过空", rebound, _cs(rebound)))
+        _cands.append((f"反抽阻力({rebound:.2f})不过空", rebound, stop if stop > rebound else _cs(rebound)))
     else:
-        _cands.append((f"反抽阻力({rebound:.2f})不过空", rebound, _cs(rebound)))
+        _cands.append((f"反抽阻力({rebound:.2f})不过空", rebound, stop if stop > rebound else _cs(rebound)))
     # 主 RR / 门槛 / 临界表一律 T1 口径；T2/R2 同源展示，不得用远目标凑过 1.5R。
     # 改前候选把「目标」写成 T2、RR 却按 T1 算，展示与门槛不是同一个价。
     for name, e, cs in _cands:
         if name.startswith("破位延续"):
             cs = max(cs, _p["stop"])
         obj = short_objectives(e, cs, t1, t2)
+        if "反抽" in name:
+            obj["zone_low"] = zone_low
+            obj["zone_high"] = zone_high
+            obj["zone_valid"] = zone_valid
         noise = (cs - e) < NOISE_ATR * atr
         tag = "  ⚠ 噪声带（止损距离 <0.25×ATR，假赔率）" if noise else ""
         print("  " + format_short_objectives(name, obj, near_wall=t1) + tag)
+        if "反抽" in name:
+            if zone_valid and zone_low is not None and zone_high is not None:
+                rr_lo = rr_ratio(zone_low, t1, cs)
+                print(f"    反抽入场区 [{zone_low:.2f}, {zone_high:.2f}]"
+                      f"  下沿 RR {('%.2f' % rr_lo) if rr_lo is not None else '—'}"
+                      f"  区内按实际入场价计仓：budget/(止损-入场)")
+                if spot:
+                    st, reasons, _g = leg_hang_status(
+                        name, rebound, cs, t1, obj.get("rr1"), spot,
+                        zone_low=zone_low, zone_high=zone_high, zone_valid=zone_valid)
+                    print(f"    现价 {spot:.2f} → {st}；" + "；".join(reasons))
+            else:
+                print("    反抽入场区无效：可挂门槛已越过结构上沿，今日不追跌")
     print()
     print("── RR 临界入场价（★ T1 口径：与主 RR / 门槛 / 判决同尺）──")
     for rr in RR_LADDER:
@@ -619,13 +762,19 @@ def main():
             eb, _, em = R.bars_from_us(etf_code)
             etf_ref = eb[-1]["c"]
             _ep = rebound
-            rows = [("空点", _ep), ("止损", stop),
+            rows = [("空点上沿", _ep), ("止损", stop),
                     (f"T1({t1_lbl})", t1), (f"T2({t2_lbl})", t2)]
             print(f"  {etf_code}  昨收 {etf_ref:.4g}  系数 {lev}x"
                   f"{'(实测beta)' if a.beta else ''}")
             for name, px in rows:
                 print(f"    {name:<10} 正股 {px:9.2f} → {etf_code} "
                       f"{etf_from_underlying(px, ref, etf_ref, lev):.4g}")
+            if zone_valid and zone_low is not None and zone_high is not None:
+                etf_hi = etf_from_underlying(zone_high, ref, etf_ref, lev)
+                etf_lo = etf_from_underlying(zone_low, ref, etf_ref, lev)
+                print(f"    反抽区     正股 [{zone_low:.2f}, {zone_high:.2f}] → "
+                      f"{etf_code} [{min(etf_hi, etf_lo):.4g}, {max(etf_hi, etf_lo):.4g}]"
+                      f"（正股上沿对应 ETF 买区下沿）")
         except Exception as e:
             print(f"  [{etf_code}] 换算取数失败：{e}")
         # ★★ 老罗的用法（2026-10-31）：看**正股**的背景与信号，用**反向ETF**入场。
