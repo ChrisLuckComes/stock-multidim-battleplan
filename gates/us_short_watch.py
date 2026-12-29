@@ -118,11 +118,12 @@ def one_card(sym, pairs, allow_night=True):
     pl = plan_levels(bars, anchor, STRUCT_STOP_ATR, lv=lv)
     atr = pl["atr"]
     main_cands = []
+    rebound = pl.get("rebound", pl["s_broken"])
     if pl["broken"]:
         main_cands.append(("破位延续空", anchor, pl["stop"]))
-        main_cands.append(("反抽S_broken不过空", pl["s_broken"], pl["stop"]))
+        main_cands.append(("反抽阻力不过空", rebound, pl["stop"]))
     else:
-        main_cands.append(("反抽R1不过空", pl["r1"], pl["stop"]))
+        main_cands.append(("反抽阻力不过空", rebound, pl["stop"]))
     rr_ladder = []
     t1, t2 = pl["t1"], pl["t2"]
     for rr in (3.0, 2.5, 2.0, 1.5, 1.0):
@@ -150,7 +151,7 @@ def one_card(sym, pairs, allow_night=True):
                         % (cur_pct, DEEP_D, trig_pct, trig_px)}
     chase = []
     if ctx and ctx.get("alive") and prev_low5:
-        for lvl, nm in ((pl["s_broken"], "反抽S_broken不过"), (pl["r1"], "反抽R1不过")):
+        for lvl, nm in ((pl.get("rebound", pl["s_broken"]), "反抽阻力不过"), (pl["r1"], "反抽R1不过")):
             # ⚠ 只留**距现价 ≤1.5×ATR** 的反抽位：太远的反抽（如 +24%）当日摸不到，
             #   报了也是噪音（老罗：一屏干净、别看无效档）。
             if lvl > anchor and (lvl - anchor) <= 1.5 * atr:

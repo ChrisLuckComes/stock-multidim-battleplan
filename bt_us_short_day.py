@@ -40,10 +40,9 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import rule123 as R                                  # noqa: E402
-from levels import (NOISE_ATR, levels_from_bars,           # noqa: E402
-                    structural_levels)
+from levels import NOISE_ATR, levels_from_bars             # noqa: E402
 from us_short import (STRUCT_STOP_ATR, load_reverse_etf,   # noqa: E402
-                      rr_ratio)
+                      plan_levels, rr_ratio)
 
 OUT_DIR = os.path.join(HERE, "out_us")
 DEFAULT_SYMBOLS = ["MU", "SNDK", "SKHY", "SOXX"]
@@ -174,30 +173,18 @@ def build_setup(sym, stop_atr=STRUCT_STOP_ATR):
     bars = daily_bars_t1(sym)
     lv = levels_from_bars(bars)
     ref = lv["last_close"]                       # ★ 锚 = 昨收（不用今天实时价）
-    atr = lv["atr14"]
-    lows, highs = structural_levels(bars)
-    low_px = [px for (_i, px) in lows]
-    high_px = [px for (_i, px) in highs]
-
-    sup_below = sorted([p for p in low_px if p < ref], reverse=True)   # 下方支撑(近→远)
-    sup_above = sorted([p for p in low_px if p >= ref])                # 刚破/上方支撑
-    res_above = sorted([p for p in high_px if p > ref])                # 上方阻力(近→远)
-
-    t1 = sup_below[0] if sup_below else ref * 0.95
-    t2 = sup_below[1] if len(sup_below) > 1 else t1 * 0.95
-    s_broken = sup_above[0] if sup_above else ref * 1.03
-    r1 = res_above[0] if res_above else ref * 1.03
-    broken = bool(sup_above) and ref < s_broken
+    pl = plan_levels(bars, ref, stop_atr, lv=lv)
+    rebound = pl.get("rebound", pl["s_broken"])
 
     return {
-        "sym": sym.upper(), "ref": ref, "atr": atr,
+        "sym": sym.upper(), "ref": ref, "atr": pl["atr"],
         "last_date": lv["last_date"], "ma20": lv["ma20"], "rsi14": lv.get("rsi14"),
         "prev_low": lv["prev_low"], "prev_high": lv["prev_high"],
-        "t1": t1, "t2": t2, "s_broken": s_broken, "r1": r1,
-        "broken": broken,
-        "stop_lvl": s_broken if broken else r1,
-        "stop": (s_broken if broken else r1) + stop_atr * atr,
-        "n_lows": len(low_px), "n_highs": len(high_px),
+        "t1": pl["t1"], "t2": pl["t2"], "s_broken": rebound, "r1": pl["r1"],
+        "broken": pl["broken"],
+        "stop_lvl": rebound,
+        "stop": rebound + stop_atr * pl["atr"],
+        "n_lows": len(pl["lows"]), "n_highs": len(pl["highs"]),
     }
 
 
