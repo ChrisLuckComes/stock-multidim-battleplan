@@ -28,6 +28,8 @@
     python bt_us_short_day.py --session regular     # 只回放 09:30 后（默认含盘前）
     python bt_us_short_day.py --detail MU           # 打印关键节点明细
     python bt_us_short_day.py --actual MU 1055      # 对照老罗实际那笔（盘前1055空）
+    python bt_us_short_day.py --daily-compare       # 多日日线对照：单点 vs 入场区
+    python bt_us_short_day.py --stop-compare        # 紧止损 vs 0.30×ATR，1% 固定风险曲线
 """
 import argparse
 import json
@@ -414,11 +416,18 @@ def main():
     ap.add_argument("--html", action="store_true", help="渲染 HTML 回测报告到 out_us/")
     ap.add_argument("--daily-compare", action="store_true",
                     help="多日日线对照：单点 rebound vs 入场区，无未来函数")
+    ap.add_argument("--stop-compare", action="store_true",
+                    help="紧止损对照：1%% 固定风险账户曲线 + 跳空穿越止损")
     ap.add_argument("--start", default="2026-06-29")
     ap.add_argument("--end", default="2026-12-29")
     ap.add_argument("--replay-mu", action="store_true",
                     help="打印 MU 2026-12-17 至 2026-12-29 逐日入场区回放")
+    ap.add_argument("--risk-pct", type=float, default=0.01,
+                    help="固定风险账户单笔风险占权益比例（默认 0.01）")
     a = ap.parse_args()
+    if a.stop_compare:
+        run_stop_compare(a)
+        return
     if a.daily_compare or a.replay_mu:
         run_daily_compare(a)
         return
@@ -673,10 +682,22 @@ def _yahoo_bars_1y(sym):
     return bars
 
 
-def _daily_exit(bars, i, stop, t1, hold=DAILY_HOLD):
+def _daily_exit(bars, i, stop, t1, hold=DAILY_HOLD, gap_open=False):
+    """日线出场。同日先止损后目标。
+
+    gap_open=False：触及止损按 stop 价成交（旧口径）。
+    gap_open=True：持仓隔夜后若次日开盘已越过止损，按开盘价出场，不假装停在 stop。
+    目标同理：隔夜跳空低开穿越 T1 时按开盘价平空。
+    """
     last = min(len(bars) - 1, i + hold - 1)
     for j in range(i, last + 1):
         b = bars[j]
+        if gap_open and j > i:
+            o = float(b["o"])
+            if o + 1e-12 >= stop:
+                return o, j, "stop_gap"
+            if o - 1e-12 <= t1:
+                return o, j, "t1_gap"
         if b["h"] + 1e-12 >= stop:
             return stop, j, "stop"
         if b["l"] - 1e-12 <= t1:
@@ -710,8 +731,13 @@ def _summarize_trades(trades):
     )
 
 
-def run_daily_mode(bars, start, end, mode="point", k=ZONE_ATR, stop_atr=STRUCT_STOP_ATR):
-    """无未来函数日线回放。mode=point 用单点 rebound；mode=zone 用入场区保守成交。"""
+def run_daily_mode(bars, start, end, mode="point", k=ZONE_ATR, stop_atr=STRUCT_STOP_ATR,
+                  stop_spec=None, gap_open=False, lev=2.0):
+    """无未来函数日线回放。mode=point 用单点 rebound；mode=zone 用入场区保守成交。
+
+    入场区始终按 baseline 0.30×ATR 止损计算，避免改止损时连入场门槛一起漂。
+    stop_spec 只改出场止损；None 时保持原 zone_stop / 单点口径。
+    """
     trades = []
     busy_until = -1
     for i, b in enumerate(bars):
@@ -721,7 +747,7 @@ def run_daily_mode(bars, start, end, mode="point", k=ZONE_ATR, stop_atr=STRUCT_S
         prior = bars[:i]
         anchor = prior[-1]["c"]
         try:
-            pl = plan_levels(prior, anchor, stop_atr)
+            pl = plan_levels(prior, anchor, STRUCT_STOP_ATR if stop_spec else stop_atr)
         except Exception:
             continue
         t1 = pl["t1"]
@@ -742,17 +768,27 @@ def run_daily_mode(bars, start, end, mode="point", k=ZONE_ATR, stop_atr=STRUCT_S
             fill = conservative_zone_fill(b["o"], b["h"], zlo, zhi)
             if fill is None:
                 continue
-            stop = zone_stop(zhi, atr, stop_atr, entry=fill)
+            if stop_spec is None:
+                stop = zone_stop(zhi, atr, stop_atr, entry=fill)
+            else:
+                stop = resolve_stop(stop_spec, fill, zhi, atr)
             if stop is None or not (stop > fill > t1):
                 continue
             rr = rr_ratio(fill, t1, stop)
             if not short_hang_rr_ok(rr, name="反抽阻力不过空", entry=fill, t1=t1):
                 continue
-        exit_px, j, why = _daily_exit(bars, i, stop, t1)
-        ret = (fill - exit_px) / fill - 2.0 * DAILY_COST
+        exit_px, j, why = _daily_exit(bars, i, stop, t1, gap_open=gap_open)
+        ret_gross = (fill - exit_px) / fill
+        ret = ret_gross - 2.0 * DAILY_COST
+        stop_pct = (stop - fill) / fill if fill else None
+        r_mult = (ret / stop_pct) if stop_pct else None
         trades.append({
             "d": d, "fill": fill, "stop": stop, "t1": t1,
-            "exit": exit_px, "why": why, "ret": ret, "rr": rr,
+            "exit": exit_px, "why": why, "ret": ret, "ret_gross": ret_gross,
+            "rr": rr, "atr": atr, "stop_pct": stop_pct, "r": r_mult,
+            "etf_stop_pct": (stop_pct * lev) if stop_pct is not None else None,
+            "etf_ret": ret_gross * lev - 2.0 * DAILY_COST,
+            "lev": lev,
             "exit_d": str(bars[j]["d"])[:10],
             "o": b["o"], "h": b["h"], "l": b["l"], "c": b["c"],
             "zone_low": pl.get("zone_low"), "zone_high": pl.get("zone_high"),
@@ -865,6 +901,595 @@ def run_daily_compare(a):
                      px(r["l"]), px(r["c"]),
                      "是" if r["filled"] else "否",
                      px(r["fill"]), r["outcome"]))
+
+
+# ─────────────── 紧止损对照 + 1% 固定风险账户曲线 ───────────────
+RISK_PCT_DEFAULT = 0.01
+START_EQUITY = 100000.0
+TINY_STRUCT_BUF = 0.0002  # 0.02%，钉在结构上沿外侧
+STOP_VARIANTS = (
+    {"id": "baseline_030", "label": "baseline zone_high+0.30ATR",
+     "kind": "baseline", "atr": 0.30, "noise_floor": True},
+    {"id": "luk_struct_000", "label": "Luk struct zone_high+0.02%",
+     "kind": "struct", "atr": 0.00, "pct_buf": TINY_STRUCT_BUF, "noise_floor": False},
+    {"id": "luk_struct_005", "label": "Luk struct zone_high+0.05ATR",
+     "kind": "struct", "atr": 0.05, "noise_floor": False},
+    {"id": "luk_struct_010", "label": "Luk struct zone_high+0.10ATR",
+     "kind": "struct", "atr": 0.10, "noise_floor": False},
+    {"id": "luk_struct_015", "label": "Luk struct zone_high+0.15ATR",
+     "kind": "struct", "atr": 0.15, "noise_floor": False},
+    {"id": "luk_entry_010", "label": "Luk entry fill+0.10ATR",
+     "kind": "entry", "atr": 0.10, "noise_floor": False},
+    {"id": "luk_entry_015", "label": "Luk entry fill+0.15ATR",
+     "kind": "entry", "atr": 0.15, "noise_floor": False},
+    {"id": "luk_entry_020", "label": "Luk entry fill+0.20ATR",
+     "kind": "entry", "atr": 0.20, "noise_floor": False},
+    {"id": "fixed_1pct", "label": "fixed 1.0% underlying",
+     "kind": "pct", "pct": 0.010, "noise_floor": False},
+    {"id": "fixed_15pct", "label": "fixed 1.5% underlying",
+     "kind": "pct", "pct": 0.015, "noise_floor": False},
+    {"id": "fixed_2pct", "label": "fixed 2.0% underlying",
+     "kind": "pct", "pct": 0.020, "noise_floor": False},
+)
+
+
+def resolve_stop(spec, fill, zone_high, atr):
+    """按对照档计算止损。Luk 档绕过 0.25×ATR 噪声下限，否则紧止损测不到。"""
+    if spec is None or fill is None:
+        return None
+    kind = spec.get("kind")
+    fill = float(fill)
+    if kind == "baseline":
+        return zone_stop(zone_high, atr, spec.get("atr", STRUCT_STOP_ATR), entry=fill)
+    if kind == "struct":
+        if zone_high is None or atr is None:
+            return None
+        buf = float(spec.get("atr") or 0.0) * float(atr)
+        pct_buf = float(spec.get("pct_buf") or 0.0) * float(zone_high)
+        st = float(zone_high) + max(buf, pct_buf)
+        if spec.get("noise_floor"):
+            st = max(st, fill + NOISE_ATR * float(atr))
+        return st
+    if kind == "entry":
+        if atr is None:
+            return None
+        return fill + float(spec["atr"]) * float(atr)
+    if kind == "pct":
+        return fill * (1.0 + float(spec["pct"]))
+    raise ValueError("unknown stop kind: %s" % kind)
+
+
+def _lev_map():
+    pairs = load_reverse_etf()
+    out = {}
+    for sym in DAILY_POOL:
+        out[sym] = float((pairs.get(sym) or {}).get("lev") or 2.0)
+    return out
+
+
+def _trade_r(trade):
+    r = trade.get("r")
+    if r is not None:
+        return r
+    fill, stop, ret = trade.get("fill"), trade.get("stop"), trade.get("ret")
+    if None in (fill, stop, ret) or fill <= 0 or stop <= fill:
+        return None
+    return ret / ((stop - fill) / fill)
+
+
+def summarize_stop_trades(trades):
+    """成交统计：胜率、R、利润因子、止损宽度、最大单笔亏损、连亏。"""
+    n = len(trades)
+    empty = dict(
+        fills=0, win_rate=0.0, avg_r=0.0, total_r=0.0, profit_factor=0.0,
+        avg_stop_pct=0.0, avg_etf_stop_pct=0.0, max_loss_r=0.0,
+        max_loss_etf_pct=0.0, worst_lose_streak=0, raw_max_dd=0.0,
+        gap_stops=0,
+    )
+    if not n:
+        return empty
+    rs = [_trade_r(t) or 0.0 for t in trades]
+    wins = [t for t in trades if t["ret"] > 0]
+    gp = sum(t["ret"] for t in trades if t["ret"] > 0)
+    gl = -sum(t["ret"] for t in trades if t["ret"] < 0)
+    pf = (gp / gl) if gl > 0 else (float("inf") if gp > 0 else 0.0)
+    eq = peak = 0.0
+    mdd = 0.0
+    streak = worst = 0
+    max_loss_r = 0.0
+    max_loss_etf = 0.0
+    for t, r in zip(trades, rs):
+        eq += t["ret"]
+        peak = max(peak, eq)
+        mdd = min(mdd, eq - peak)
+        if t["ret"] < 0:
+            streak += 1
+            worst = max(worst, streak)
+        else:
+            streak = 0
+        max_loss_r = min(max_loss_r, r)
+        etf_ret = t.get("etf_ret")
+        if etf_ret is None:
+            lev = float(t.get("lev") or 2.0)
+            etf_ret = t.get("ret_gross", t["ret"]) * lev - 2.0 * DAILY_COST
+        max_loss_etf = min(max_loss_etf, etf_ret)
+    stop_pcts = [t["stop_pct"] for t in trades if t.get("stop_pct")]
+    etf_stops = [t["etf_stop_pct"] for t in trades if t.get("etf_stop_pct")]
+    return dict(
+        fills=n,
+        win_rate=len(wins) / n,
+        avg_r=sum(rs) / n,
+        total_r=sum(rs),
+        profit_factor=pf,
+        avg_stop_pct=(sum(stop_pcts) / len(stop_pcts)) if stop_pcts else 0.0,
+        avg_etf_stop_pct=(sum(etf_stops) / len(etf_stops)) if etf_stops else 0.0,
+        max_loss_r=max_loss_r,
+        max_loss_etf_pct=max_loss_etf,
+        worst_lose_streak=worst,
+        raw_max_dd=mdd,
+        gap_stops=sum(1 for t in trades if t.get("why") == "stop_gap"),
+    )
+
+
+def simulate_fixed_risk_account(trades, risk_pct=RISK_PCT_DEFAULT,
+                                start_equity=START_EQUITY, capital_mode="etf",
+                                lev_of=None):
+    """按时间顺序走 1% 固定风险账户。
+
+    单笔风险预算 = 当前权益 × risk_pct。
+    underlying：名义本金 = min(可用现金, 预算 / 正股止损%)。
+    etf：反向 ETF 占用资金 = 正股名义 / lev，上限 100% 现金；
+         盈亏按 ETF 近似收益 lev×正股涨跌 − 双边成本。
+    隔夜跳空穿越止损时，实际亏损可以超过 1R。
+    同日先平掉 exit_d < 当日 的仓，再开新仓；当日平仓的资金当日不回流。
+    """
+    lev_of = lev_of or {}
+    ordered = sorted(trades, key=lambda t: (t["d"], t.get("sym") or "", t.get("exit_d") or ""))
+    equity = float(start_equity)
+    peak = equity
+    max_dd = 0.0
+    cash_locked = 0.0
+    open_pos = []
+    curve = [{"d": None, "equity": equity, "event": "start"}]
+    skipped_cash = 0
+
+    def _mark(dd_equity):
+        nonlocal peak, max_dd
+        peak = max(peak, dd_equity)
+        if peak > 0:
+            max_dd = min(max_dd, dd_equity / peak - 1.0)
+
+    def _close_due(asof, inclusive):
+        nonlocal equity, cash_locked, open_pos
+        remain = []
+        for pos in open_pos:
+            due = pos["exit_d"] < asof or (inclusive and pos["exit_d"] == asof)
+            if not due:
+                remain.append(pos)
+                continue
+            equity += pos["pnl"]
+            cash_locked -= pos["capital"]
+            _mark(equity)
+            curve.append({
+                "d": pos["exit_d"], "equity": equity, "event": "exit",
+                "sym": pos["sym"], "pnl": pos["pnl"], "r": pos["r"],
+            })
+        open_pos = remain
+        if cash_locked < 0:
+            cash_locked = 0.0
+
+    dates = sorted({t["d"] for t in ordered} | {t["exit_d"] for t in ordered})
+    by_entry = {}
+    for t in ordered:
+        by_entry.setdefault(t["d"], []).append(t)
+
+    for d in dates:
+        _close_due(d, inclusive=False)
+        for t in by_entry.get(d, []):
+            stop_pct = t.get("stop_pct")
+            if not stop_pct or stop_pct <= 0 or equity <= 0:
+                skipped_cash += 1
+                continue
+            lev = float(t.get("lev") or lev_of.get(t.get("sym"), 2.0) or 2.0)
+            budget = equity * float(risk_pct)
+            free = max(0.0, equity - cash_locked)
+            if capital_mode == "underlying":
+                notional = budget / stop_pct
+                capital = min(free, notional, equity)
+                if capital <= 0:
+                    skipped_cash += 1
+                    continue
+                pnl = capital * t["ret"]
+            else:
+                etf_stop = stop_pct * lev
+                capital = budget / etf_stop
+                capital = min(free, capital, equity)
+                if capital <= 0:
+                    skipped_cash += 1
+                    continue
+                etf_ret = t.get("etf_ret")
+                if etf_ret is None:
+                    etf_ret = t.get("ret_gross", t["ret"]) * lev - 2.0 * DAILY_COST
+                pnl = capital * etf_ret
+            cash_locked += capital
+            open_pos.append({
+                "sym": t.get("sym"), "exit_d": t["exit_d"], "capital": capital,
+                "pnl": pnl, "r": _trade_r(t),
+            })
+        _close_due(d, inclusive=True)
+
+    if open_pos:
+        last_d = dates[-1] if dates else None
+        _close_due(last_d or "9999-99-99", inclusive=True)
+
+    total_ret = (equity / start_equity - 1.0) if start_equity else 0.0
+    return dict(
+        start_equity=start_equity,
+        end_equity=equity,
+        total_return=total_ret,
+        max_drawdown=max_dd,
+        n_trades=len(ordered),
+        skipped_cash=skipped_cash,
+        curve=curve,
+        capital_mode=capital_mode,
+        risk_pct=risk_pct,
+    )
+
+
+def _yahoo_bars_15m(sym):
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    path = os.path.join(CACHE_DIR, "us_short_bt_%s_15m.json" % sym.upper())
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            payload = json.load(f)
+        bars = payload.get("bars") or []
+        if bars:
+            return bars
+    bars, _spot, _meta = R.bars_from_yahoo_min(sym, interval="15m", range_="60d")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"symbol": sym.upper(), "bars": bars}, f)
+    return bars
+
+
+def _group_15m_by_day(bars_15m):
+    grouped = {}
+    for b in bars_15m or []:
+        day = str(b.get("d") or "")[:10]
+        if not day:
+            continue
+        grouped.setdefault(day, []).append(b)
+    for day in grouped:
+        grouped[day].sort(key=lambda x: str(x.get("d") or ""))
+    return grouped
+
+
+def _is_reject_bar(bar):
+    """15m 拒绝：收阴，或收盘低于开盘方向上的冲高失败。"""
+    o, h, c = float(bar["o"]), float(bar["h"]), float(bar["c"])
+    if c < o - 1e-12:
+        return True
+    rng = h - float(bar["l"])
+    if rng <= 0:
+        return False
+    return (h - c) / rng >= 0.5 and c <= o + 1e-12
+
+
+def run_15m_reject_mode(daily_bars, bars_15m, start, end, lev=2.0, gap_open=True):
+    """入场区触及后，等 15m 拒绝K，止损=该K最高价×1.001。"""
+    grouped = _group_15m_by_day(bars_15m)
+    trades = []
+    busy_until = -1
+    for i, b in enumerate(daily_bars):
+        d = str(b["d"])[:10]
+        if d < start or d > end or i < 21 or i <= busy_until:
+            continue
+        sess = grouped.get(d) or []
+        if not sess:
+            continue
+        prior = daily_bars[:i]
+        try:
+            pl = plan_levels(prior, prior[-1]["c"], STRUCT_STOP_ATR)
+        except Exception:
+            continue
+        zlo, zhi, t1, atr = pl.get("zone_low"), pl.get("zone_high"), pl["t1"], pl["atr"]
+        if not pl.get("zone_valid") or zlo is None or zhi is None:
+            continue
+        entered = False
+        fill = stop = None
+        entry_k = None
+        for k, bar in enumerate(sess):
+            hi, lo, cl = float(bar["h"]), float(bar["l"]), float(bar["c"])
+            if hi + 1e-12 >= zlo and lo - 1e-12 <= zhi:
+                entered = True
+            if not entered or not _is_reject_bar(bar):
+                continue
+            if cl > zhi + 1e-12:
+                continue
+            cand = cl if zlo - 1e-12 <= cl <= zhi + 1e-12 else None
+            if cand is None and hi + 1e-12 >= zlo:
+                cand = min(zhi, max(zlo, cl))
+            if cand is None or not (t1 < cand <= zhi + 1e-12):
+                continue
+            st = float(bar["h"]) * 1.001
+            if not (st > cand > t1):
+                continue
+            rr = rr_ratio(cand, t1, st)
+            if not short_hang_rr_ok(rr, name="反抽阻力不过空", entry=cand, t1=t1):
+                continue
+            fill, stop, entry_k = cand, st, k
+            break
+        if fill is None:
+            continue
+        exit_px, exit_j, why = _exit_after_15m(
+            daily_bars, grouped, i, entry_k, stop, t1, gap_open=gap_open)
+        ret_gross = (fill - exit_px) / fill
+        ret = ret_gross - 2.0 * DAILY_COST
+        stop_pct = (stop - fill) / fill
+        trades.append({
+            "d": d, "fill": fill, "stop": stop, "t1": t1,
+            "exit": exit_px, "why": why, "ret": ret, "ret_gross": ret_gross,
+            "rr": rr_ratio(fill, t1, stop), "atr": atr, "stop_pct": stop_pct,
+            "r": ret / stop_pct, "etf_stop_pct": stop_pct * lev,
+            "etf_ret": ret_gross * lev - 2.0 * DAILY_COST, "lev": lev,
+            "exit_d": str(daily_bars[exit_j]["d"])[:10],
+            "zone_low": zlo, "zone_high": zhi, "rebound": pl["rebound"],
+        })
+        busy_until = exit_j
+    return trades
+
+
+def _exit_after_15m(daily_bars, grouped, day_i, entry_k, stop, t1, gap_open=True,
+                    hold=DAILY_HOLD):
+    last = min(len(daily_bars) - 1, day_i + hold - 1)
+    entry_day = str(daily_bars[day_i]["d"])[:10]
+    sess = grouped.get(entry_day) or []
+    for bar in sess[entry_k:]:
+        if float(bar["h"]) + 1e-12 >= stop:
+            return stop, day_i, "stop"
+        if float(bar["l"]) - 1e-12 <= t1:
+            return t1, day_i, "t1"
+    for j in range(day_i + 1, last + 1):
+        day = str(daily_bars[j]["d"])[:10]
+        bars = grouped.get(day) or []
+        if bars:
+            o = float(bars[0]["o"])
+            if gap_open and o + 1e-12 >= stop:
+                return o, j, "stop_gap"
+            if gap_open and o - 1e-12 <= t1:
+                return o, j, "t1_gap"
+            for bar in bars:
+                if float(bar["h"]) + 1e-12 >= stop:
+                    return stop, j, "stop"
+                if float(bar["l"]) - 1e-12 <= t1:
+                    return t1, j, "t1"
+        else:
+            px, jj, why = _daily_exit(daily_bars, j, stop, t1, hold=1, gap_open=gap_open)
+            return px, jj, why
+    return daily_bars[last]["c"], last, "time"
+
+
+def _fmt_pf(pf):
+    return "inf" if pf == float("inf") else "%.3f" % pf
+
+
+def _print_variant_block(label, stats, acct_etf, acct_und, per_sym):
+    print("%s" % label)
+    print("  成交 %d  胜率 %.1f%%  平均R %+.3f  合计R %+.2f  利润因子 %s  跳空止损 %d"
+          % (stats["fills"], stats["win_rate"] * 100.0, stats["avg_r"],
+             stats["total_r"], _fmt_pf(stats["profit_factor"]), stats["gap_stops"]))
+    print("  平均止损 正股 %.2f%% / 杠杆ETF %.2f%%  最大单笔 %.2fR / ETF %+.2f%%  最长连亏 %d"
+          % (stats["avg_stop_pct"] * 100.0, stats["avg_etf_stop_pct"] * 100.0,
+             stats["max_loss_r"], stats["max_loss_etf_pct"] * 100.0,
+             stats["worst_lose_streak"]))
+    print("  1%%风险账户(ETF资金) 收益 %+.2f%%  最大回撤 %.2f%%"
+          % (acct_etf["total_return"] * 100.0, acct_etf["max_drawdown"] * 100.0))
+    print("  1%%风险账户(正股名义上限) 收益 %+.2f%%  最大回撤 %.2f%%"
+          % (acct_und["total_return"] * 100.0, acct_und["max_drawdown"] * 100.0))
+    if per_sym:
+        bits = []
+        for sym, row in per_sym:
+            bits.append("%s %+0.2f%%/%0.2f%% n=%d"
+                        % (sym, row["total_return"] * 100.0,
+                           row["max_drawdown"] * 100.0, row["n_trades"]))
+        print("  分标的 ETF账户 收益/回撤: " + "  ".join(bits))
+
+
+def _collect_zone_trades(bars_by_sym, start, end, spec, gap_open, lev_of):
+    trades = []
+    for sym, bars in bars_by_sym.items():
+        zt = run_daily_mode(
+            bars, start, end, mode="zone", stop_spec=spec, gap_open=gap_open,
+            lev=lev_of.get(sym, 2.0))
+        for t in zt:
+            t["sym"] = sym
+        trades.extend(zt)
+    trades.sort(key=lambda t: (t["d"], t.get("sym") or ""))
+    return trades
+
+
+def run_stop_compare(a):
+    start, end = a.start, a.end
+    risk_pct = float(getattr(a, "risk_pct", RISK_PCT_DEFAULT) or RISK_PCT_DEFAULT)
+    if a.symbols == DEFAULT_SYMBOLS:
+        symbols = list(DAILY_POOL)
+    else:
+        symbols = [s.upper() for s in (a.symbols or DAILY_POOL)]
+    lev_of = _lev_map()
+    print("=" * 96)
+    print("美股反抽空 · 紧止损 vs 0.30×ATR · %s ~ %s" % (start, end))
+    print("口径：昨收锚 / 入场区冻结 baseline / T1 / 最多 3 日 / 单边 5bp / 同日先止损")
+    print("账户：单笔风险 %.2f%% 权益；ETF 资金=正股名义/杠杆，现金上限 100%%"
+          % (risk_pct * 100.0))
+    print("出场并列：exact-stop（触及按 stop） vs gap-open（隔夜跳空按开盘）")
+    print("=" * 96)
+
+    bars_by_sym = {}
+    for sym in symbols:
+        try:
+            bars_by_sym[sym] = _yahoo_bars_1y(sym)
+        except Exception as e:
+            print("[%s] 日线取数失败：%s: %s" % (sym, type(e).__name__, e))
+    if not bars_by_sym:
+        print("无日线，停止。")
+        return
+
+    report = {"start": start, "end": end, "risk_pct": risk_pct, "variants": []}
+    best = None
+    for gap_open, gap_name in ((False, "exact-stop"), (True, "gap-open")):
+        print()
+        print("════ 出场口径 %s ════" % gap_name)
+        for spec in STOP_VARIANTS:
+            trades = _collect_zone_trades(
+                bars_by_sym, start, end, spec, gap_open, lev_of)
+            stats = summarize_stop_trades(trades)
+            acct_etf = simulate_fixed_risk_account(
+                trades, risk_pct=risk_pct, capital_mode="etf", lev_of=lev_of)
+            acct_und = simulate_fixed_risk_account(
+                trades, risk_pct=risk_pct, capital_mode="underlying", lev_of=lev_of)
+            per_sym = []
+            for sym in symbols:
+                sub = [t for t in trades if t.get("sym") == sym]
+                per_sym.append((sym, simulate_fixed_risk_account(
+                    sub, risk_pct=risk_pct, capital_mode="etf", lev_of=lev_of)))
+            print()
+            _print_variant_block(
+                "── %s · %s ──" % (spec["label"], gap_name),
+                stats, acct_etf, acct_und, per_sym)
+            row = {
+                "id": spec["id"], "label": spec["label"], "gap": gap_name,
+                "stats": stats,
+                "acct_etf": {k: v for k, v in acct_etf.items() if k != "curve"},
+                "acct_und": {k: v for k, v in acct_und.items() if k != "curve"},
+            }
+            report["variants"].append(row)
+            if gap_open:
+                score = (
+                    acct_etf["total_return"] / max(1e-9, abs(acct_etf["max_drawdown"]) or 1e-9),
+                    acct_etf["total_return"],
+                    acct_etf["max_drawdown"],
+                )
+                if best is None or score > best[0]:
+                    best = (score, spec, stats, acct_etf)
+
+    print()
+    print("════ 15m 拒绝高点止损 ════")
+    m15_starts = []
+    m15_ends = []
+    m15_trades_exact = []
+    m15_trades_gap = []
+    for sym, bars in bars_by_sym.items():
+        try:
+            m15 = _yahoo_bars_15m(sym)
+        except Exception as e:
+            print("[%s] 15m 取数失败：%s: %s" % (sym, type(e).__name__, e))
+            continue
+        if not m15:
+            print("[%s] 15m 为空" % sym)
+            continue
+        m15_starts.append(str(m15[0]["d"])[:10])
+        m15_ends.append(str(m15[-1]["d"])[:10])
+        w0 = max(start, str(m15[0]["d"])[:10])
+        w1 = min(end, str(m15[-1]["d"])[:10])
+        print("  %s 15m 可用 %s ~ %s  (%d 根)"
+              % (sym, str(m15[0]["d"]), str(m15[-1]["d"]), len(m15)))
+        for gap_open, bucket in ((False, m15_trades_exact), (True, m15_trades_gap)):
+            zt = run_15m_reject_mode(
+                bars, m15, w0, w1, lev=lev_of.get(sym, 2.0), gap_open=gap_open)
+            for t in zt:
+                t["sym"] = sym
+            bucket.extend(zt)
+    if m15_starts:
+        w0_m15, w1_m15 = min(m15_starts), max(m15_ends)
+        print("15m 覆盖区间（各标的交集外沿）：%s ~ %s" % (w0_m15, w1_m15))
+        print("Yahoo 15m 通常只给近 60 日，不能覆盖 2026-06-29 起的全日线窗口。")
+        print("同窗口日线 baseline（gap-open）对照：")
+        base_same = _collect_zone_trades(
+            bars_by_sym, w0_m15, w1_m15, STOP_VARIANTS[0], True, lev_of)
+        st_same = summarize_stop_trades(base_same)
+        ac_same = simulate_fixed_risk_account(
+            base_same, risk_pct=risk_pct, capital_mode="etf", lev_of=lev_of)
+        print("  成交 %d  胜率 %.1f%%  平均R %+.3f  利润因子 %s  "
+              "1%%ETF账户 %+.2f%%  回撤 %.2f%%"
+              % (st_same["fills"], st_same["win_rate"] * 100.0, st_same["avg_r"],
+                 _fmt_pf(st_same["profit_factor"]),
+                 ac_same["total_return"] * 100.0, ac_same["max_drawdown"] * 100.0))
+        report["baseline_same_15m_window"] = {
+            "start": w0_m15, "end": w1_m15, "stats": st_same,
+            "acct_etf": {k: v for k, v in ac_same.items() if k != "curve"},
+        }
+    else:
+        print("15m 数据不可用，本档跳过。")
+    for gap_name, bucket in (("exact-stop", m15_trades_exact), ("gap-open", m15_trades_gap)):
+        bucket.sort(key=lambda t: (t["d"], t.get("sym") or ""))
+        stats = summarize_stop_trades(bucket)
+        acct_etf = simulate_fixed_risk_account(
+            bucket, risk_pct=risk_pct, capital_mode="etf", lev_of=lev_of)
+        acct_und = simulate_fixed_risk_account(
+            bucket, risk_pct=risk_pct, capital_mode="underlying", lev_of=lev_of)
+        print()
+        _print_variant_block("── 15m rejection high+0.1%% · %s ──" % gap_name,
+                             stats, acct_etf, acct_und, [])
+        report["variants"].append({
+            "id": "m15_reject", "label": "15m rejection high+0.1%", "gap": gap_name,
+            "stats": stats,
+            "acct_etf": {k: v for k, v in acct_etf.items() if k != "curve"},
+            "acct_und": {k: v for k, v in acct_und.items() if k != "curve"},
+            "range": [min(m15_starts), max(m15_ends)] if m15_starts else None,
+        })
+
+    mu_bars = bars_by_sym.get("MU")
+    if mu_bars:
+        print()
+        print("── MU 逐日回放 2026-12-17 ~ 2026-12-29 ──")
+        print("baseline 0.30ATR vs gap-open 下 Calmar 最高档（收益/回撤；未必回撤更小）")
+        best_spec = best[1] if best else STOP_VARIANTS[0]
+        print("Calmar 最高档：%s" % best_spec["label"])
+        _print_mu_replay_pair(mu_bars, best_spec)
+
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    outp = os.path.join(CACHE_DIR, "us_short_stop_compare_%s_%s.json" % (start, end))
+    with open(outp, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2, default=str)
+    print()
+    print("对照结果已写入 %s" % outp)
+    print("gates/us_short.py 默认 STRUCT_STOP_ATR 本次不自动改；是否改默认看 gap-open 风险调整结果。")
+
+
+def _print_mu_replay_pair(bars, best_spec):
+    def px(v):
+        return "   —  " if v is None else "%7.2f" % v
+
+    print("日期        口径            区下沿   区上沿    止损     T1     开     高     低     收   成交  成交价  结果")
+    start, end = "2026-12-17", "2026-12-29"
+    for spec, tag in ((STOP_VARIANTS[0], "baseline"), (best_spec, "best")):
+        trades = run_daily_mode(
+            bars, start, end, mode="zone", stop_spec=spec, gap_open=True, lev=2.0)
+        by_d = {t["d"]: t for t in trades}
+        for i, b in enumerate(bars):
+            d = str(b["d"])[:10]
+            if d < start or d > end or i < 21:
+                continue
+            prior = bars[:i]
+            pl = plan_levels(prior, prior[-1]["c"], STRUCT_STOP_ATR)
+            t = by_d.get(d)
+            stop = t["stop"] if t else resolve_stop(
+                spec, pl.get("zone_high") or 0.0, pl.get("zone_high"), pl["atr"])
+            outcome = "未成交"
+            fill = None
+            if t:
+                fill = t["fill"]
+                outcome = "%s %.2f 收益 %+.2f%% R %+.2f" % (
+                    t["why"], t["exit"], t["ret"] * 100.0, t.get("r") or 0.0)
+            elif pl.get("zone_valid"):
+                fill_try = conservative_zone_fill(
+                    b["o"], b["h"], pl.get("zone_low"), pl.get("zone_high"))
+                if fill_try is not None:
+                    outcome = "触及但可挂口径不足"
+            print("%s %-14s %s %s %s %s %s %s %s %s  %s  %s  %s"
+                  % (d, tag, px(pl.get("zone_low")), px(pl.get("zone_high")),
+                     px(stop), px(pl["t1"]), px(b["o"]), px(b["h"]),
+                     px(b["l"]), px(b["c"]),
+                     "是" if t else "否", px(fill), outcome))
 
 
 if __name__ == "__main__":
