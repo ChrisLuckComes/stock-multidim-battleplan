@@ -4,7 +4,8 @@ import json
 from pathlib import Path
 
 from bt_us_short_day import (
-    STOP_VARIANTS, _daily_exit, resolve_stop, simulate_fixed_risk_account,
+    STOP_VARIANTS, _daily_exit, _exit_15m_same_day, bars_before_cutoff,
+    normalize_15m_to_et, resolve_stop, simulate_fixed_risk_account,
     summarize_stop_trades,
 )
 from gates.us_short import STRUCT_STOP_ATR, zone_stop
@@ -143,3 +144,43 @@ def test_mu_fixture_exists_for_replay_window():
     days = [b["d"] for b in payload["bars"]]
     assert "2026-12-17" in days
     assert "2026-12-29" in days
+
+
+def test_hold_one_day_ignores_next_open_gap():
+    bars = _bars_gap_stop()
+    px, j, why = _daily_exit(bars, 0, stop=102.0, t1=90.0, hold=1, gap_open=True)
+    assert j == 0
+    assert why == "time"
+    assert px == 100.5
+
+
+def test_utc_15m_converts_to_eastern_and_cutoff_1230():
+    raw = [
+        {"d": "2026-12-23 14:30", "o": 1, "h": 1, "l": 1, "c": 1},  # 09:30 ET
+        {"d": "2026-12-23 17:15", "o": 1, "h": 1, "l": 1, "c": 1},  # 12:15 ET
+        {"d": "2026-12-23 17:30", "o": 1, "h": 1, "l": 1, "c": 1},  # 12:30 ET
+        {"d": "2026-12-23 20:45", "o": 1, "h": 1, "l": 1, "c": 1},  # 15:45 ET
+    ]
+    et = normalize_15m_to_et(raw)
+    assert et[0]["d"] == "2026-12-23 09:30"
+    kept = bars_before_cutoff(et, "12:30")
+    assert [b["d"][11:] for b in kept] == ["09:30", "12:15"]
+    close_kept = bars_before_cutoff(et, "16:00")
+    assert close_kept[-1]["d"].endswith("15:45")
+
+
+def test_same_day_15m_flattens_at_cutoff_close():
+    sess = [
+        {"d": "2026-12-23 10:00", "o": 100, "h": 100.5, "l": 99.5, "c": 100.2},
+        {"d": "2026-12-23 12:15", "o": 99.0, "h": 99.2, "l": 98.4, "c": 98.6},
+    ]
+    px, why = _exit_15m_same_day(sess, 0, stop=103.0, t1=90.0)
+    assert why == "cutoff_flat"
+    assert px == 98.6
+
+
+def test_same_day_15m_stop_before_target():
+    sess = [{"d": "2026-12-23 10:00", "o": 100, "h": 103.5, "l": 90.0, "c": 91.0}]
+    px, why = _exit_15m_same_day(sess, 0, stop=102.0, t1=92.0)
+    assert why == "stop"
+    assert px == 102.0

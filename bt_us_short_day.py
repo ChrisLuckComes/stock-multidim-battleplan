@@ -30,12 +30,14 @@
     python bt_us_short_day.py --actual MU 1055      # 对照老罗实际那笔（盘前1055空）
     python bt_us_short_day.py --daily-compare       # 多日日线对照：单点 vs 入场区
     python bt_us_short_day.py --stop-compare        # 紧止损 vs 0.30×ATR，1% 固定风险曲线
+    python bt_us_short_day.py --intraday-flat       # 不隔夜：当日收盘平 + 15m 睡觉前平
 """
 import argparse
 import json
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -418,6 +420,10 @@ def main():
                     help="多日日线对照：单点 rebound vs 入场区，无未来函数")
     ap.add_argument("--stop-compare", action="store_true",
                     help="紧止损对照：1%% 固定风险账户曲线 + 跳空穿越止损")
+    ap.add_argument("--intraday-flat", action="store_true",
+                    help="不隔夜对照：日线 hold=1 当日收盘平 + 15m 截止平仓")
+    ap.add_argument("--cutoff", default="12:30",
+                    help="睡觉前平仓的美东时刻，默认 12:30；可再跑 13:00")
     ap.add_argument("--start", default="2026-06-29")
     ap.add_argument("--end", default="2026-12-29")
     ap.add_argument("--replay-mu", action="store_true",
@@ -425,6 +431,9 @@ def main():
     ap.add_argument("--risk-pct", type=float, default=0.01,
                     help="固定风险账户单笔风险占权益比例（默认 0.01）")
     a = ap.parse_args()
+    if a.intraday_flat:
+        run_intraday_flat(a)
+        return
     if a.stop_compare:
         run_stop_compare(a)
         return
@@ -732,7 +741,7 @@ def _summarize_trades(trades):
 
 
 def run_daily_mode(bars, start, end, mode="point", k=ZONE_ATR, stop_atr=STRUCT_STOP_ATR,
-                  stop_spec=None, gap_open=False, lev=2.0):
+                  stop_spec=None, gap_open=False, lev=2.0, hold=DAILY_HOLD):
     """无未来函数日线回放。mode=point 用单点 rebound；mode=zone 用入场区保守成交。
 
     入场区始终按 baseline 0.30×ATR 止损计算，避免改止损时连入场门槛一起漂。
@@ -777,7 +786,7 @@ def run_daily_mode(bars, start, end, mode="point", k=ZONE_ATR, stop_atr=STRUCT_S
             rr = rr_ratio(fill, t1, stop)
             if not short_hang_rr_ok(rr, name="反抽阻力不过空", entry=fill, t1=t1):
                 continue
-        exit_px, j, why = _daily_exit(bars, i, stop, t1, gap_open=gap_open)
+        exit_px, j, why = _daily_exit(bars, i, stop, t1, hold=hold, gap_open=gap_open)
         ret_gross = (fill - exit_px) / fill
         ret = ret_gross - 2.0 * DAILY_COST
         stop_pct = (stop - fill) / fill if fill else None
@@ -1153,7 +1162,7 @@ def _yahoo_bars_15m(sym):
 
 def _group_15m_by_day(bars_15m):
     grouped = {}
-    for b in bars_15m or []:
+    for b in normalize_15m_to_et(bars_15m):
         day = str(b.get("d") or "")[:10]
         if not day:
             continue
@@ -1161,6 +1170,163 @@ def _group_15m_by_day(bars_15m):
     for day in grouped:
         grouped[day].sort(key=lambda x: str(x.get("d") or ""))
     return grouped
+
+
+ET_TZ = ZoneInfo("America/New_York")
+SH_TZ = ZoneInfo("Asia/Shanghai")
+INTRADAY_HOLD = 1
+SLEEP_CUTOFFS = ("12:30", "13:00")
+CLOSE_CUTOFF = "16:00"
+INTRADAY_STOP_IDS = (
+    "baseline_030", "luk_struct_000", "luk_struct_005", "luk_struct_010",
+    "luk_entry_010", "luk_entry_015", "fixed_1pct", "fixed_15pct",
+)
+M15_ZONE_IDS = (
+    "baseline_030", "luk_struct_000", "luk_entry_010", "fixed_1pct",
+)
+
+
+def parse_hhmm(txt):
+    hh, mm = str(txt).split(":")
+    return int(hh), int(mm)
+
+
+def infer_stamp_tz(bars_15m):
+    """根据各日第一根 15m 的时刻判断缓存时区。"""
+    firsts = {}
+    for b in bars_15m or []:
+        raw = str(b.get("d") or "")
+        day, tm = raw[:10], raw[11:16]
+        if not day or not tm:
+            continue
+        if day not in firsts or tm < firsts[day]:
+            firsts[day] = tm
+    if not firsts:
+        return timezone.utc
+    counts = {}
+    for tm in firsts.values():
+        counts[tm] = counts.get(tm, 0) + 1
+    common = max(counts, key=counts.get)
+    if common.startswith("09:3") or common.startswith("9:3"):
+        return ET_TZ
+    if common[:2] in ("21", "22"):
+        return SH_TZ
+    return timezone.utc
+
+
+def bar_et_datetime(bar, stamp_tz=None):
+    """把 15m 时间戳换成美东。"""
+    raw = str(bar.get("d") or "")
+    dt = datetime.strptime(raw[:16], "%Y-%m-%d %H:%M")
+    tz = stamp_tz or timezone.utc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=tz)
+    return dt.astimezone(ET_TZ)
+
+
+def normalize_15m_to_et(bars_15m):
+    tz = infer_stamp_tz(bars_15m)
+    out = []
+    for b in bars_15m or []:
+        nb = dict(b)
+        et = bar_et_datetime(b, tz)
+        nb["d"] = et.strftime("%Y-%m-%d %H:%M")
+        out.append(nb)
+    return out
+
+
+def bar_end_et(bar):
+    raw = str(bar.get("d") or "")
+    dt = datetime.strptime(raw[:16], "%Y-%m-%d %H:%M")
+    return dt.replace(tzinfo=ET_TZ) + timedelta(minutes=15)
+
+
+def bars_before_cutoff(sess, cutoff_et):
+    """只保留结束时刻 <= cutoff 的 bar。12:30 截止用 12:15 那根的收盘价。"""
+    hh, mm = parse_hhmm(cutoff_et)
+    cutoff_mins = hh * 60 + mm
+    out = []
+    for bar in sess or []:
+        end = bar_end_et(bar)
+        if end.hour * 60 + end.minute <= cutoff_mins:
+            out.append(bar)
+    return out
+
+
+def _exit_15m_same_day(sess, entry_k, stop, t1):
+    """入场后只在当日截止前的 15m 上走；同根先止损。未触发则截止收盘平。"""
+    for bar in sess[entry_k:]:
+        if float(bar["h"]) + 1e-12 >= stop:
+            return stop, "stop"
+        if float(bar["l"]) - 1e-12 <= t1:
+            return t1, "t1"
+    return float(sess[-1]["c"]), "cutoff_flat"
+
+
+def _try_zone_fill_bar(bar, zone_low, zone_high, first_bar):
+    o, h = float(bar["o"]), float(bar["h"])
+    if first_bar and o > float(zone_high) + 1e-12:
+        return None, True
+    fill = conservative_zone_fill(o, h, zone_low, zone_high)
+    return fill, False
+
+
+def run_15m_zone_mode(daily_bars, bars_15m, start, end, stop_spec, lev=2.0,
+                      cutoff_et=CLOSE_CUTOFF):
+    """15m 入场区成交，不隔夜。截止后不开新仓，未平则按截止 bar 收盘平。"""
+    grouped = _group_15m_by_day(bars_15m)
+    trades = []
+    busy_until = -1
+    for i, b in enumerate(daily_bars):
+        d = str(b["d"])[:10]
+        if d < start or d > end or i < 21 or i <= busy_until:
+            continue
+        sess = bars_before_cutoff(grouped.get(d) or [], cutoff_et)
+        if not sess:
+            continue
+        prior = daily_bars[:i]
+        try:
+            pl = plan_levels(prior, prior[-1]["c"], STRUCT_STOP_ATR)
+        except Exception:
+            continue
+        zlo, zhi, t1, atr = pl.get("zone_low"), pl.get("zone_high"), pl["t1"], pl["atr"]
+        if not pl.get("zone_valid") or zlo is None or zhi is None:
+            continue
+        fill = stop = None
+        entry_k = None
+        skipped_gap = False
+        for k, bar in enumerate(sess):
+            cand, gap = _try_zone_fill_bar(bar, zlo, zhi, first_bar=(k == 0))
+            if gap:
+                skipped_gap = True
+                break
+            if cand is None:
+                continue
+            st = resolve_stop(stop_spec, cand, zhi, atr)
+            if st is None or not (st > cand > t1):
+                continue
+            rr = rr_ratio(cand, t1, st)
+            if not short_hang_rr_ok(rr, name="反抽阻力不过空", entry=cand, t1=t1):
+                continue
+            fill, stop, entry_k = cand, st, k
+            break
+        if skipped_gap or fill is None:
+            continue
+        exit_px, why = _exit_15m_same_day(sess, entry_k, stop, t1)
+        ret_gross = (fill - exit_px) / fill
+        ret = ret_gross - 2.0 * DAILY_COST
+        stop_pct = (stop - fill) / fill
+        trades.append({
+            "d": d, "fill": fill, "stop": stop, "t1": t1,
+            "exit": exit_px, "why": why, "ret": ret, "ret_gross": ret_gross,
+            "rr": rr_ratio(fill, t1, stop), "atr": atr, "stop_pct": stop_pct,
+            "r": ret / stop_pct, "etf_stop_pct": stop_pct * lev,
+            "etf_ret": ret_gross * lev - 2.0 * DAILY_COST, "lev": lev,
+            "exit_d": d, "zone_low": zlo, "zone_high": zhi,
+            "rebound": pl["rebound"],
+        })
+        busy_until = i
+    return trades
 
 
 def _is_reject_bar(bar):
@@ -1174,16 +1340,23 @@ def _is_reject_bar(bar):
     return (h - c) / rng >= 0.5 and c <= o + 1e-12
 
 
-def run_15m_reject_mode(daily_bars, bars_15m, start, end, lev=2.0, gap_open=True):
-    """入场区触及后，等 15m 拒绝K，止损=该K最高价×1.001。"""
+def run_15m_reject_mode(daily_bars, bars_15m, start, end, lev=2.0, gap_open=True,
+                       cutoff_et=None, hold=DAILY_HOLD):
+    """入场区触及后，等 15m 拒绝K，止损=该K最高价×1.001。
+
+    cutoff_et 给定时：截止后不再开仓，未平仓按截止 bar 收盘平，且不隔夜。
+    """
     grouped = _group_15m_by_day(bars_15m)
     trades = []
     busy_until = -1
+    same_day = cutoff_et is not None or hold <= 1
     for i, b in enumerate(daily_bars):
         d = str(b["d"])[:10]
         if d < start or d > end or i < 21 or i <= busy_until:
             continue
         sess = grouped.get(d) or []
+        if cutoff_et:
+            sess = bars_before_cutoff(sess, cutoff_et)
         if not sess:
             continue
         prior = daily_bars[:i]
@@ -1220,8 +1393,13 @@ def run_15m_reject_mode(daily_bars, bars_15m, start, end, lev=2.0, gap_open=True
             break
         if fill is None:
             continue
-        exit_px, exit_j, why = _exit_after_15m(
-            daily_bars, grouped, i, entry_k, stop, t1, gap_open=gap_open)
+        if same_day:
+            exit_px, why = _exit_15m_same_day(sess, entry_k, stop, t1)
+            exit_j = i
+        else:
+            exit_px, exit_j, why = _exit_after_15m(
+                daily_bars, grouped, i, entry_k, stop, t1, gap_open=gap_open,
+                hold=hold)
         ret_gross = (fill - exit_px) / fill
         ret = ret_gross - 2.0 * DAILY_COST
         stop_pct = (stop - fill) / fill
@@ -1294,12 +1472,13 @@ def _print_variant_block(label, stats, acct_etf, acct_und, per_sym):
         print("  分标的 ETF账户 收益/回撤: " + "  ".join(bits))
 
 
-def _collect_zone_trades(bars_by_sym, start, end, spec, gap_open, lev_of):
+def _collect_zone_trades(bars_by_sym, start, end, spec, gap_open, lev_of,
+                         hold=DAILY_HOLD):
     trades = []
     for sym, bars in bars_by_sym.items():
         zt = run_daily_mode(
             bars, start, end, mode="zone", stop_spec=spec, gap_open=gap_open,
-            lev=lev_of.get(sym, 2.0))
+            lev=lev_of.get(sym, 2.0), hold=hold)
         for t in zt:
             t["sym"] = sym
         trades.extend(zt)
@@ -1490,6 +1669,202 @@ def _print_mu_replay_pair(bars, best_spec):
                      px(stop), px(pl["t1"]), px(b["o"]), px(b["h"]),
                      px(b["l"]), px(b["c"]),
                      "是" if t else "否", px(fill), outcome))
+
+
+def _spec_by_id(sid):
+    for spec in STOP_VARIANTS:
+        if spec["id"] == sid:
+            return spec
+    raise KeyError(sid)
+
+
+def _print_flat_row(label, stats, acct):
+    print("%s" % label)
+    print("  成交 %d  胜率 %.1f%%  平均R %+.3f  利润因子 %s"
+          % (stats["fills"], stats["win_rate"] * 100.0, stats["avg_r"],
+             _fmt_pf(stats["profit_factor"])))
+    print("  1%%ETF账户 收益 %+.2f%%  回撤 %.2f%%  最大单笔 %.2fR / ETF %+.2f%%  最长连亏 %d"
+          % (acct["total_return"] * 100.0, acct["max_drawdown"] * 100.0,
+             stats["max_loss_r"], stats["max_loss_etf_pct"] * 100.0,
+             stats["worst_lose_streak"]))
+
+
+def _eval_trades(trades, risk_pct, lev_of):
+    stats = summarize_stop_trades(trades)
+    acct = simulate_fixed_risk_account(
+        trades, risk_pct=risk_pct, capital_mode="etf", lev_of=lev_of)
+    return stats, acct
+
+
+def run_intraday_flat(a):
+    start, end = a.start, a.end
+    risk_pct = float(getattr(a, "risk_pct", RISK_PCT_DEFAULT) or RISK_PCT_DEFAULT)
+    if a.symbols == DEFAULT_SYMBOLS:
+        symbols = list(DAILY_POOL)
+    else:
+        symbols = [s.upper() for s in (a.symbols or DAILY_POOL)]
+    lev_of = _lev_map()
+    print("=" * 96)
+    print("美股反抽空 · 不隔夜对照 · %s ~ %s" % (start, end))
+    print("规则：睡觉前平 / 当日收盘平；零隔夜跳空。同日先止损后 T1。")
+    print("账户：单笔风险 %.2f%%；ETF 资金=正股名义/杠杆，现金上限 100%%"
+          % (risk_pct * 100.0))
+    print("=" * 96)
+
+    bars_by_sym = {}
+    m15_by_sym = {}
+    for sym in symbols:
+        try:
+            bars_by_sym[sym] = _yahoo_bars_1y(sym)
+        except Exception as e:
+            print("[%s] 日线取数失败：%s: %s" % (sym, type(e).__name__, e))
+            continue
+        try:
+            m15_by_sym[sym] = _yahoo_bars_15m(sym)
+        except Exception as e:
+            print("[%s] 15m 取数失败：%s: %s" % (sym, type(e).__name__, e))
+    if not bars_by_sym:
+        print("无日线，停止。")
+        return
+
+    report = {"start": start, "end": end, "risk_pct": risk_pct, "daily": [], "m15": []}
+
+    print()
+    print("════ 日线 hold=1 · 当日收盘平 · 无隔夜 ════")
+    daily_best_tight = None
+    for sid in INTRADAY_STOP_IDS:
+        spec = _spec_by_id(sid)
+        trades = _collect_zone_trades(
+            bars_by_sym, start, end, spec, gap_open=False, lev_of=lev_of,
+            hold=INTRADAY_HOLD)
+        stats, acct = _eval_trades(trades, risk_pct, lev_of)
+        print()
+        _print_flat_row("── %s · 当日收盘平 ──" % spec["label"], stats, acct)
+        report["daily"].append({
+            "id": sid, "label": spec["label"], "stats": stats,
+            "acct_etf": {k: v for k, v in acct.items() if k != "curve"},
+        })
+        if sid != "baseline_030":
+            key = (acct["max_drawdown"], acct["total_return"])
+            if daily_best_tight is None or key > daily_best_tight[0]:
+                daily_best_tight = (key, spec, stats, acct)
+
+    m15_starts, m15_ends = [], []
+    for sym, m15 in m15_by_sym.items():
+        if m15:
+            m15_starts.append(str(m15[0]["d"])[:10])
+            m15_ends.append(str(m15[-1]["d"])[:10])
+            print("  %s 15m %s ~ %s (%d 根)"
+                  % (sym, m15[0]["d"], m15[-1]["d"], len(m15)))
+    if not m15_starts:
+        print("15m 不可用，跳过睡觉前平。")
+    else:
+        w0, w1 = min(m15_starts), max(m15_ends)
+        print("15m 窗口 %s ~ %s" % (w0, w1))
+        cutoffs = []
+        user_cut = getattr(a, "cutoff", None) or "12:30"
+        for c in (user_cut, "12:30", "13:00", CLOSE_CUTOFF):
+            if c not in cutoffs:
+                cutoffs.append(c)
+        m15_best = None
+        for cutoff in cutoffs:
+            tag = "当日收盘平" if cutoff == CLOSE_CUTOFF else "睡觉前平 %s ET" % cutoff
+            print()
+            print("════ 15m · %s · 不隔夜 ════" % tag)
+            for sid in M15_ZONE_IDS:
+                spec = _spec_by_id(sid)
+                trades = []
+                for sym, bars in bars_by_sym.items():
+                    m15 = m15_by_sym.get(sym) or []
+                    zt = run_15m_zone_mode(
+                        bars, m15, w0, w1, spec, lev=lev_of.get(sym, 2.0),
+                        cutoff_et=cutoff)
+                    for t in zt:
+                        t["sym"] = sym
+                    trades.extend(zt)
+                trades.sort(key=lambda t: (t["d"], t.get("sym") or ""))
+                stats, acct = _eval_trades(trades, risk_pct, lev_of)
+                print()
+                _print_flat_row("── %s · %s ──" % (spec["label"], tag), stats, acct)
+                report["m15"].append({
+                    "id": sid, "cutoff": cutoff, "stats": stats,
+                    "acct_etf": {k: v for k, v in acct.items() if k != "curve"},
+                })
+                if sid != "baseline_030" and cutoff != CLOSE_CUTOFF:
+                    key = (acct["max_drawdown"], acct["total_return"])
+                    if m15_best is None or key > m15_best[0]:
+                        m15_best = (key, spec, cutoff, stats, acct)
+            trades = []
+            for sym, bars in bars_by_sym.items():
+                m15 = m15_by_sym.get(sym) or []
+                zt = run_15m_reject_mode(
+                    bars, m15, w0, w1, lev=lev_of.get(sym, 2.0),
+                    gap_open=False, cutoff_et=cutoff, hold=INTRADAY_HOLD)
+                for t in zt:
+                    t["sym"] = sym
+                trades.extend(zt)
+            trades.sort(key=lambda t: (t["d"], t.get("sym") or ""))
+            stats, acct = _eval_trades(trades, risk_pct, lev_of)
+            print()
+            _print_flat_row("── 15m rejection high+0.1%% · %s ──" % tag, stats, acct)
+            report["m15"].append({
+                "id": "m15_reject", "cutoff": cutoff, "stats": stats,
+                "acct_etf": {k: v for k, v in acct.items() if k != "curve"},
+            })
+            if cutoff != CLOSE_CUTOFF:
+                key = (acct["max_drawdown"], acct["total_return"])
+                if m15_best is None or key > m15_best[0]:
+                    m15_best = (key, {"id": "m15_reject",
+                                      "label": "15m rejection high+0.1%"},
+                                cutoff, stats, acct)
+
+        mu_bars = bars_by_sym.get("MU")
+        mu_15 = m15_by_sym.get("MU")
+        if mu_bars and mu_15:
+            print()
+            print("── MU 15m 睡觉前平回放 2026-12-17 ~ 2026-12-29 ──")
+            if m15_best:
+                spec = m15_best[1]
+                cutoff = m15_best[2]
+                print("紧止损回撤最优档：%s · cutoff %s ET" % (spec["label"], cutoff))
+            else:
+                spec = _spec_by_id("luk_struct_000")
+                cutoff = "12:30"
+            _print_mu_15m_replay(mu_bars, mu_15, spec, cutoff)
+
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    outp = os.path.join(CACHE_DIR, "us_short_intraday_flat_%s_%s.json" % (start, end))
+    with open(outp, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2, default=str)
+    print()
+    print("不隔夜对照已写入 %s" % outp)
+
+
+def _print_mu_15m_replay(daily_bars, bars_15m, spec, cutoff):
+    start, end = "2026-12-17", "2026-12-29"
+    print("日期        档                 截止   成交价    止损     出场     原因         收益      R")
+    base = _spec_by_id("baseline_030")
+    rows = [("baseline", base)]
+    if spec.get("id") != "baseline_030":
+        rows.append(("tight", spec))
+    for tag, sp in rows:
+        if sp.get("id") == "m15_reject":
+            trades = run_15m_reject_mode(
+                daily_bars, bars_15m, start, end, lev=2.0, gap_open=False,
+                cutoff_et=cutoff, hold=1)
+        else:
+            trades = run_15m_zone_mode(
+                daily_bars, bars_15m, start, end, sp, lev=2.0, cutoff_et=cutoff)
+        by_d = {t["d"]: t for t in trades}
+        for d in sorted({str(b["d"])[:10] for b in daily_bars
+                         if start <= str(b["d"])[:10] <= end}):
+            t = by_d.get(d)
+            if not t:
+                print("%s %-16s %s     —        —        —     未成交" % (d, tag, cutoff))
+                continue
+            print("%s %-16s %s  %7.2f  %7.2f  %7.2f  %-10s %+7.2f%% %+6.2f"
+                  % (d, tag, cutoff, t["fill"], t["stop"], t["exit"], t["why"],
+                     t["ret"] * 100.0, t.get("r") or 0.0))
 
 
 if __name__ == "__main__":
