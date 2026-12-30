@@ -50,7 +50,10 @@ import rule123 as R                                  # noqa: E402
 from levels import NOISE_ATR, levels_from_bars             # noqa: E402
 from us_short import (STRUCT_STOP_ATR, ZONE_ATR, load_reverse_etf,   # noqa: E402
                       plan_levels, rr_ratio, conservative_zone_fill,
-                      point_rebound_fill, zone_stop, short_hang_rr_ok)
+                      point_rebound_fill, zone_stop, short_hang_rr_ok,
+                      bars_before_cutoff, detect_15m_rejection,
+                      is_15m_reject_bar, normalize_15m_to_et,
+                      reject_bar_stop)
 
 OUT_DIR = os.path.join(HERE, "out_us")
 DEFAULT_SYMBOLS = ["MU", "SNDK", "SKHY", "SOXX"]
@@ -1172,8 +1175,6 @@ def _group_15m_by_day(bars_15m):
     return grouped
 
 
-ET_TZ = ZoneInfo("America/New_York")
-SH_TZ = ZoneInfo("Asia/Shanghai")
 INTRADAY_HOLD = 1
 SLEEP_CUTOFFS = ("12:30", "13:00")
 CLOSE_CUTOFF = "16:00"
@@ -1186,71 +1187,8 @@ M15_ZONE_IDS = (
 )
 
 
-def parse_hhmm(txt):
-    hh, mm = str(txt).split(":")
-    return int(hh), int(mm)
-
-
-def infer_stamp_tz(bars_15m):
-    """根据各日第一根 15m 的时刻判断缓存时区。"""
-    firsts = {}
-    for b in bars_15m or []:
-        raw = str(b.get("d") or "")
-        day, tm = raw[:10], raw[11:16]
-        if not day or not tm:
-            continue
-        if day not in firsts or tm < firsts[day]:
-            firsts[day] = tm
-    if not firsts:
-        return timezone.utc
-    counts = {}
-    for tm in firsts.values():
-        counts[tm] = counts.get(tm, 0) + 1
-    common = max(counts, key=counts.get)
-    if common.startswith("09:3") or common.startswith("9:3"):
-        return ET_TZ
-    if common[:2] in ("21", "22"):
-        return SH_TZ
-    return timezone.utc
-
-
-def bar_et_datetime(bar, stamp_tz=None):
-    """把 15m 时间戳换成美东。"""
-    raw = str(bar.get("d") or "")
-    dt = datetime.strptime(raw[:16], "%Y-%m-%d %H:%M")
-    tz = stamp_tz or timezone.utc
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=tz)
-    return dt.astimezone(ET_TZ)
-
-
-def normalize_15m_to_et(bars_15m):
-    tz = infer_stamp_tz(bars_15m)
-    out = []
-    for b in bars_15m or []:
-        nb = dict(b)
-        et = bar_et_datetime(b, tz)
-        nb["d"] = et.strftime("%Y-%m-%d %H:%M")
-        out.append(nb)
-    return out
-
-
-def bar_end_et(bar):
-    raw = str(bar.get("d") or "")
-    dt = datetime.strptime(raw[:16], "%Y-%m-%d %H:%M")
-    return dt.replace(tzinfo=ET_TZ) + timedelta(minutes=15)
-
-
-def bars_before_cutoff(sess, cutoff_et):
-    """只保留结束时刻 <= cutoff 的 bar。12:30 截止用 12:15 那根的收盘价。"""
-    hh, mm = parse_hhmm(cutoff_et)
-    cutoff_mins = hh * 60 + mm
-    out = []
-    for bar in sess or []:
-        end = bar_end_et(bar)
-        if end.hour * 60 + end.minute <= cutoff_mins:
-            out.append(bar)
-    return out
+def _is_reject_bar(bar):
+    return is_15m_reject_bar(bar)
 
 
 def _exit_15m_same_day(sess, entry_k, stop, t1):
@@ -1367,31 +1305,19 @@ def run_15m_reject_mode(daily_bars, bars_15m, start, end, lev=2.0, gap_open=True
         zlo, zhi, t1, atr = pl.get("zone_low"), pl.get("zone_high"), pl["t1"], pl["atr"]
         if not pl.get("zone_valid") or zlo is None or zhi is None:
             continue
-        entered = False
-        fill = stop = None
+        det = detect_15m_rejection(
+            sess, zlo, zhi, t1,
+            cutoff_et=cutoff_et or CLOSE_CUTOFF,
+            now_et=None, session_date=d, completed_only=False)
+        if det.get("entry") is None or det.get("stop") is None:
+            continue
+        fill, stop = det["entry"], det["stop"]
         entry_k = None
         for k, bar in enumerate(sess):
-            hi, lo, cl = float(bar["h"]), float(bar["l"]), float(bar["c"])
-            if hi + 1e-12 >= zlo and lo - 1e-12 <= zhi:
-                entered = True
-            if not entered or not _is_reject_bar(bar):
-                continue
-            if cl > zhi + 1e-12:
-                continue
-            cand = cl if zlo - 1e-12 <= cl <= zhi + 1e-12 else None
-            if cand is None and hi + 1e-12 >= zlo:
-                cand = min(zhi, max(zlo, cl))
-            if cand is None or not (t1 < cand <= zhi + 1e-12):
-                continue
-            st = float(bar["h"]) * 1.001
-            if not (st > cand > t1):
-                continue
-            rr = rr_ratio(cand, t1, st)
-            if not short_hang_rr_ok(rr, name="反抽阻力不过空", entry=cand, t1=t1):
-                continue
-            fill, stop, entry_k = cand, st, k
-            break
-        if fill is None:
+            if bar is det.get("bar") or bar.get("d") == det.get("bar_time"):
+                entry_k = k
+                break
+        if entry_k is None:
             continue
         if same_day:
             exit_px, why = _exit_15m_same_day(sess, entry_k, stop, t1)

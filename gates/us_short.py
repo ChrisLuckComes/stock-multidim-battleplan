@@ -52,6 +52,8 @@ import argparse
 import json
 import os
 import sys
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.abspath(os.path.join(HERE, ".."))
@@ -248,6 +250,302 @@ def zone_stop(zone_high, atr, stop_atr=STRUCT_STOP_ATR, entry=None):
     if entry is not None and st > float(entry):
         st = max(st, float(entry) + NOISE_ATR * float(atr))
     return st
+
+
+# ── 反抽进区 + 15m 受阻确认 + 15m 高点极小止损 + 不隔夜睡前平 ──
+# 回测胜出档：bt_us_short_day --intraday-flat。实盘与回测共用下面这些函数。
+ET_TZ = ZoneInfo("America/New_York")
+SH_TZ = ZoneInfo("Asia/Shanghai")
+REJECT_STOP_BUF = 0.001
+DEFAULT_SLEEP_CUTOFF_ET = "13:00"
+CLOSE_CUTOFF_ET = "16:00"
+DEFAULT_15M_RISK_PCT = 0.01
+FLATTEN_NOTE = "不隔夜，睡前（默认 13:00 ET / 上海约 02:00）前平仓"
+
+
+def parse_hhmm(txt):
+    hh, mm = str(txt).split(":")
+    return int(hh), int(mm)
+
+
+def infer_stamp_tz(bars_15m):
+    """根据各日第一根 15m 的时刻判断缓存时区。"""
+    firsts = {}
+    for b in bars_15m or []:
+        raw = str(b.get("d") or "")
+        day, tm = raw[:10], raw[11:16]
+        if not day or not tm:
+            continue
+        if day not in firsts or tm < firsts[day]:
+            firsts[day] = tm
+    if not firsts:
+        return timezone.utc
+    counts = {}
+    for tm in firsts.values():
+        counts[tm] = counts.get(tm, 0) + 1
+    common = max(counts, key=counts.get)
+    if common.startswith("09:3") or common.startswith("9:3"):
+        return ET_TZ
+    if common[:2] in ("21", "22"):
+        return SH_TZ
+    return timezone.utc
+
+
+def bar_et_datetime(bar, stamp_tz=None):
+    raw = str(bar.get("d") or "")
+    dt = datetime.strptime(raw[:16], "%Y-%m-%d %H:%M")
+    tz = stamp_tz or timezone.utc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=tz)
+    return dt.astimezone(ET_TZ)
+
+
+def normalize_15m_to_et(bars_15m):
+    tz = infer_stamp_tz(bars_15m)
+    out = []
+    for b in bars_15m or []:
+        nb = dict(b)
+        et = bar_et_datetime(b, tz)
+        nb["d"] = et.strftime("%Y-%m-%d %H:%M")
+        out.append(nb)
+    return out
+
+
+def bar_end_et(bar):
+    raw = str(bar.get("d") or "")
+    dt = datetime.strptime(raw[:16], "%Y-%m-%d %H:%M")
+    return dt.replace(tzinfo=ET_TZ) + timedelta(minutes=15)
+
+
+def bars_before_cutoff(sess, cutoff_et):
+    """只保留结束时刻 <= cutoff 的 bar。13:00 截止用 12:45 那根的收盘价。"""
+    hh, mm = parse_hhmm(cutoff_et)
+    cutoff_mins = hh * 60 + mm
+    out = []
+    for bar in sess or []:
+        end = bar_end_et(bar)
+        if end.hour * 60 + end.minute <= cutoff_mins:
+            out.append(bar)
+    return out
+
+
+def is_15m_reject_bar(bar):
+    """15m 拒绝：收阴，或收盘低于开盘方向上的冲高失败。与回测同一口径。"""
+    o, h, c = float(bar["o"]), float(bar["h"]), float(bar["c"])
+    if c < o - 1e-12:
+        return True
+    rng = h - float(bar["l"])
+    if rng <= 0:
+        return False
+    return (h - c) / rng >= 0.5 and c <= o + 1e-12
+
+
+def reject_bar_stop(bar_high, buf=REJECT_STOP_BUF):
+    """15m 受阻确认后的紧止损：该根最高价 + 0.1%。不走 0.25×ATR 噪声下限。"""
+    if bar_high is None:
+        return None
+    return float(bar_high) * (1.0 + float(buf))
+
+
+def _risk_fraction(risk_pct):
+    if risk_pct is None:
+        return DEFAULT_15M_RISK_PCT
+    risk = float(risk_pct)
+    if risk > 1.0:
+        return risk / 100.0
+    return risk
+
+
+def size_short_etf_fixed_risk(account, risk_pct, und_entry, und_stop, lev,
+                              etf_entry=None, cash=None):
+    """1% 固定风险：反向 ETF 资金 = 正股名义 / 杠杆，现金上限 100%。"""
+    out = {
+        "ok": False, "account": None, "risk_pct": None, "budget": None,
+        "und_entry": und_entry, "und_stop": und_stop, "lev": lev,
+        "stop_pct": None, "etf_stop_pct": None,
+        "und_notional": None, "etf_capital": None,
+        "und_shares": 0, "etf_shares": 0, "max_loss": None,
+        "capped_by": None,
+    }
+    if None in (account, und_entry, und_stop, lev):
+        out["reason"] = "missing_input"
+        return out
+    account = float(account)
+    und_entry = float(und_entry)
+    und_stop = float(und_stop)
+    lev = float(lev)
+    risk = _risk_fraction(risk_pct)
+    if account <= 0 or und_entry <= 0 or und_stop <= und_entry or lev <= 0 or risk <= 0:
+        out["reason"] = "invalid_input"
+        return out
+    budget = account * risk
+    stop_pct = (und_stop - und_entry) / und_entry
+    und_notional = budget / stop_pct
+    capped_by = None
+    if und_notional > account:
+        und_notional = account
+        capped_by = "account"
+    etf_capital = und_notional / lev
+    cash_cap = account if cash is None else min(account, float(cash))
+    if etf_capital > cash_cap:
+        etf_capital = cash_cap
+        und_notional = etf_capital * lev
+        capped_by = "cash"
+    und_shares = int(und_notional / und_entry)
+    etf_shares = 0
+    if etf_entry is not None and float(etf_entry) > 0:
+        etf_shares = int(etf_capital / float(etf_entry))
+        etf_capital = etf_shares * float(etf_entry)
+    max_loss = etf_capital * stop_pct * lev
+    out.update({
+        "ok": (etf_shares > 0) or (etf_entry is None and und_shares > 0),
+        "account": account, "risk_pct": risk, "budget": budget,
+        "stop_pct": stop_pct, "etf_stop_pct": stop_pct * lev,
+        "und_notional": und_notional, "etf_capital": etf_capital,
+        "und_shares": und_shares, "etf_shares": etf_shares,
+        "max_loss": max_loss, "capped_by": capped_by, "reason": None,
+    })
+    return out
+
+
+def session_15m_bars(bars_15m, session_date=None, now_et=None, completed_only=True):
+    et_bars = normalize_15m_to_et(bars_15m)
+    if session_date is None:
+        ref = now_et or datetime.now(ET_TZ)
+        session_date = ref.strftime("%Y-%m-%d")
+    day = [b for b in et_bars if str(b.get("d") or "")[:10] == str(session_date)[:10]]
+    day.sort(key=lambda x: str(x.get("d") or ""))
+    if completed_only and now_et is not None:
+        day = [b for b in day if bar_end_et(b) <= now_et]
+    return day
+
+
+def detect_15m_rejection(bars_15m, zone_low, zone_high, t1,
+                         cutoff_et=DEFAULT_SLEEP_CUTOFF_ET,
+                         now_et=None, live_px=None, session_date=None,
+                         completed_only=True):
+    """反抽进区后，等完成的 15m 受阻 K。截止后不再给新开仓信号。"""
+    out = {
+        "state": "no_data",
+        "entry": None, "stop": None, "bar": None, "bar_time": None,
+        "zone_low": zone_low, "zone_high": zone_high, "t1": t1,
+        "cutoff_et": cutoff_et or DEFAULT_SLEEP_CUTOFF_ET,
+        "flatten_note": FLATTEN_NOTE,
+        "reason": "",
+        "rr": None,
+    }
+    if zone_low is None or zone_high is None or t1 is None:
+        out["state"] = "invalid_zone"
+        out["reason"] = "入场区无效"
+        return out
+    if float(zone_low) > float(zone_high) + 1e-12:
+        out["state"] = "invalid_zone"
+        out["reason"] = "入场区无效"
+        return out
+    if not bars_15m:
+        out["reason"] = "无 15m 数据"
+        return out
+    sess = session_15m_bars(
+        bars_15m, session_date=session_date, now_et=now_et,
+        completed_only=completed_only)
+    if not sess:
+        out["reason"] = "当日无已完成 15m"
+        if live_px is not None and float(live_px) + 1e-9 >= float(zone_low):
+            out["state"] = "wait_reject"
+            out["reason"] = "价格进入反抽区，等 15m 受阻 K 线确认"
+        else:
+            out["state"] = "wait_zone"
+            out["reason"] = "等待反抽进入入场区"
+        return out
+    if float(sess[0]["o"]) > float(zone_high) + 1e-12:
+        out["state"] = "gap_above"
+        out["reason"] = "开盘已高于入场区上沿，不当反抽"
+        return out
+    cutoff = out["cutoff_et"]
+    eligible = bars_before_cutoff(sess, cutoff)
+    entered = False
+    found = None
+    for bar in eligible:
+        hi, lo, cl = float(bar["h"]), float(bar["l"]), float(bar["c"])
+        if hi + 1e-12 >= float(zone_low) and lo - 1e-12 <= float(zone_high):
+            entered = True
+        if not entered or not is_15m_reject_bar(bar):
+            continue
+        if cl > float(zone_high) + 1e-12:
+            continue
+        cand = cl if float(zone_low) - 1e-12 <= cl <= float(zone_high) + 1e-12 else None
+        if cand is None and hi + 1e-12 >= float(zone_low):
+            cand = min(float(zone_high), max(float(zone_low), cl))
+        if cand is None or not (float(t1) < cand <= float(zone_high) + 1e-12):
+            continue
+        st = reject_bar_stop(hi)
+        if st is None or not (st > cand > float(t1)):
+            continue
+        rr = rr_ratio(cand, t1, st)
+        if not short_hang_rr_ok(rr, name="反抽阻力不过空", entry=cand, t1=t1):
+            continue
+        found = (bar, cand, st, rr)
+        break
+    after_cutoff = False
+    if now_et is not None:
+        hh, mm = parse_hhmm(cutoff)
+        after_cutoff = (now_et.hour, now_et.minute) >= (hh, mm)
+    if found:
+        bar, cand, st, rr = found
+        out.update({
+            "entry": cand, "stop": st, "bar": bar,
+            "bar_time": bar.get("d"), "rr": rr,
+        })
+        if after_cutoff:
+            out["state"] = "cutoff"
+            out["reason"] = "已过截止时刻，不再开新仓；" + FLATTEN_NOTE
+        else:
+            out["state"] = "confirmed"
+            out["reason"] = "15m 受阻已确认（可空）"
+        return out
+    if after_cutoff:
+        out["state"] = "cutoff"
+        out["reason"] = "已过截止时刻，不再开新仓；" + FLATTEN_NOTE
+        return out
+    in_zone = entered
+    if live_px is not None and float(live_px) + 1e-9 >= float(zone_low):
+        in_zone = True
+    if in_zone:
+        out["state"] = "wait_reject"
+        out["reason"] = "价格进入反抽区，等 15m 受阻 K 线确认"
+    else:
+        out["state"] = "wait_zone"
+        out["reason"] = "等待反抽进入入场区 [%s, %s]" % (zone_low, zone_high)
+    return out
+
+
+def fetch_15m_bars(sym, range_="5d"):
+    try:
+        bars, _spot, _meta = R.bars_from_yahoo_min(
+            str(sym).upper(), interval="15m", range_=range_)
+        return bars or []
+    except Exception:
+        return []
+
+
+def build_15m_exec_plan(sym, plan, bars_15m=None, cutoff_et=DEFAULT_SLEEP_CUTOFF_ET,
+                        now_et=None, live_px=None, account=None, risk_pct=None,
+                        lev=2.0, etf_entry=None, cash=None, session_date=None):
+    """给 CLI / 盯盘用的 15m 执行计划。"""
+    bars = bars_15m if bars_15m is not None else fetch_15m_bars(sym)
+    det = detect_15m_rejection(
+        bars, plan.get("zone_low"), plan.get("zone_high"), plan.get("t1"),
+        cutoff_et=cutoff_et, now_et=now_et, live_px=live_px,
+        session_date=session_date)
+    sized = None
+    if det.get("state") == "confirmed" and account is not None:
+        sized = size_short_etf_fixed_risk(
+            account, risk_pct if risk_pct is not None else DEFAULT_15M_RISK_PCT,
+            det["entry"], det["stop"], lev, etf_entry=etf_entry, cash=cash)
+    det["size"] = sized
+    det["structural_stop"] = plan.get("stop")
+    det["n_15m"] = len(bars or [])
+    return det
 
 
 def leg_hang_status(name, entry, stop, t1, rr1, live, zone_low=None, zone_high=None,
@@ -498,6 +796,8 @@ def main():
                     help="夜盘无实时报价时仍用静态价判（默认关闭：只出计划、标注不可执行）")
     ap.add_argument("--asof", action="store_true",
                     help="历史复盘：禁用夜盘实时价（与 us_session_decide 同口径）")
+    ap.add_argument("--cutoff", default=DEFAULT_SLEEP_CUTOFF_ET,
+                    help="睡前平仓截止（美东 HH:MM，默认 13:00）")
     a = ap.parse_args()
     # ★ 旁证面板默认**收成一行**（一屏干净）；--full 展开
     verbose = bool(a.full)
@@ -648,6 +948,42 @@ def main():
                     print(f"    现价 {spot:.2f} → {st}；" + "；".join(reasons))
             else:
                 print("    反抽入场区无效：可挂门槛已越过结构上沿，今日不追跌")
+    print()
+    print("── 15m 受阻确认（主执行：反抽进区 + 15m 高点止损 + 不隔夜）──")
+    print("  " + FLATTEN_NOTE.replace("默认 13:00 ET", "截止 %s ET" % a.cutoff))
+    pair0 = load_reverse_etf().get(sym, {})
+    lev0 = float(a.lev or pair0.get("lev") or 2.0)
+    etf_px = None
+    if pair0.get("etf"):
+        try:
+            _eb, _es, _em = R.bars_from_us(pair0["etf"])
+            etf_px = _es or (_eb[-1]["c"] if _eb else None)
+        except Exception:
+            etf_px = None
+    m15 = build_15m_exec_plan(
+        sym, _p, cutoff_et=a.cutoff, now_et=datetime.now(ET_TZ),
+        live_px=spot, account=account,
+        risk_pct=(a.risk if a.risk is not None else DEFAULT_15M_RISK_PCT),
+        lev=lev0, etf_entry=etf_px, cash=account,
+        session_date=None if not a.asof else lv.get("last_date"))
+    if zone_valid and zone_low is not None and zone_high is not None:
+        print("  盯盘区 [%0.2f, %0.2f]  结构止损参考 %.2f（仅次选）"
+              % (zone_low, zone_high, stop))
+    print("  状态 %s — %s" % (m15.get("state"), m15.get("reason")))
+    if m15.get("state") == "confirmed":
+        print("  主信号 入场 %.2f  止损 %.2f（15m高+0.1%%）  T1 %.2f  RR %s"
+              % (m15["entry"], m15["stop"], t1,
+                 ("%.2f" % m15["rr"]) if m15.get("rr") is not None else "—"))
+        sz = m15.get("size") or {}
+        if sz:
+            print("  1%%风险 预算 $%.0f  正股约 %d 股  ETF %s %d 股  最大亏损约 $%.0f"
+                  % (sz.get("budget") or 0.0, sz.get("und_shares") or 0,
+                     pair0.get("etf") or "ETF", sz.get("etf_shares") or 0,
+                     sz.get("max_loss") or 0.0))
+        print("  " + FLATTEN_NOTE)
+    else:
+        print("  未确认前不空。等入场区内出现已完成的 15m 受阻 K，止损=该根最高价+0.1%。")
+        print("  " + FLATTEN_NOTE)
     print()
     print("── RR 临界入场价（★ T1 口径：与主 RR / 门槛 / 判决同尺）──")
     for rr in RR_LADDER:
@@ -851,8 +1187,8 @@ def main():
         for w in warnings_for(entry, stop, t1, lv["atr14"]):
             print(f"  {w}")
     print()
-    print("纪律：① 反抽到空点才空 ② 未达可挂口径不做（1.5，或正股到T1≥3%放宽） ③ 止损后同板块反手风险减半"
-          " ④ 2 倍 ETF 睡觉前无论盈亏都平仓（正股可以拿过半夜，起来盘后确认止损）")
+    print("纪律：① 反抽进区后等 15m 受阻确认才空 ② 止损=该 15m 最高价+0.1% ③ 止损后同板块反手风险减半"
+          " ④ " + FLATTEN_NOTE)
 
 
 def now_bj():
