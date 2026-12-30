@@ -347,3 +347,37 @@ def test_near_wall_below_1r_does_not_cap_target():
         bars, market="US")
     assert out["exit_plan"]["mode"] == "ema_trail"
     assert out["near_wall"] == row["near_wall"]
+
+
+def _ema21_below_ema50_but_above_floor_bars():
+    """急涨→缓跌→反弹至 EMA50 上方，EMA9>=EMA21 但 EMA21<EMA50（UAL 12-29 形态）。"""
+    from tests.gates.pb_synth import bars_from_closes
+    closes = [100 + (130 - 100) / 12 * i for i in range(12)]
+    closes += [130 - 0.2 * i for i in range(50)]
+    last = closes[-1]
+    closes += [last + 1.0 * i for i in range(1, 7)]
+    e9 = R.ema(closes[:-1], 9)
+    closes[-2] = e9 - 0.3
+    closes[-1] = e9 + 0.8
+    return bars_from_closes(closes)
+
+
+def test_ema21_below_ema50_is_not_a_veto():
+    bars = _ema21_below_ema50_but_above_floor_bars()
+    trend = trend_alignment(bars)
+    assert trend["aligned"] is True
+    assert trend["ema21_below_ema50"] is True
+    assert trend["ema9"] >= trend["ema21"]
+    assert trend["close"] > trend["ema50"]
+    row = detect(bars, market="US")
+    assert row["checks"]["ema21_below_ema50"] is True
+    assert "ema21_below_ema50_not_veto" in row["reasons"]
+    assert not any(str(x).startswith("trend_not_aligned") for x in row["reasons"])
+    assert row["eligible"] is True
+
+
+def test_close_below_ema50_still_vetoes():
+    bars = downtrend_bounce_bars()
+    row = detect(bars, market="US")
+    assert row["eligible"] is False
+    assert "trend_not_aligned:close_below_ema50" in row["reasons"]

@@ -92,7 +92,11 @@ def market_of_sym(sym):
 
 
 def trend_alignment(bars):
-    """多头排列：EMA9>=EMA21>=EMA50 且收盘站上 EMA50。"""
+    """多头倾向：EMA9>=EMA21 且收盘站上 EMA50。
+
+    2026-12-30 老罗定：EMA21<EMA50 不作为否决（仅降级为提示），
+    收盘站上 EMA50 与 EMA9>=EMA21 仍是硬条件。
+    """
     closes = _closes(bars)
     e9 = R.ema(closes, EMA_FAST)
     e21 = R.ema(closes, EMA_SLOW)
@@ -100,7 +104,8 @@ def trend_alignment(bars):
     close = closes[-1] if closes else None
     out = {
         "ema9": e9, "ema21": e21, "ema50": e50, "close": close,
-        "aligned": False, "ma_cluster": False, "reason": "ema_missing",
+        "aligned": False, "ma_cluster": False, "ema21_below_ema50": False,
+        "reason": "ema_missing",
     }
     if None in (e9, e21, close) or close <= 0:
         return out
@@ -112,20 +117,21 @@ def trend_alignment(bars):
         out["reason"] = ("ema50_unavailable_use_ema21" if stacked
                          else "short_sample_not_aligned")
         return out
-    stacked = (e9 + 1e-12 >= e21) and (e21 + 1e-12 >= e50) and (close > e50)
+    stacked = (e9 + 1e-12 >= e21) and (close > e50)
     spread = (max(e9, e21, e50) - min(e9, e21, e50)) / close
+    e21_below_e50 = bool(e21 + 1e-12 < e50)
     out["aligned"] = bool(stacked)
     out["ma_cluster"] = bool(stacked and spread <= MA_CLUSTER_PCT)
+    out["ema21_below_ema50"] = e21_below_e50
     out["spread_pct"] = spread
     if not stacked:
         if close <= e50:
             out["reason"] = "close_below_ema50"
-        elif e9 < e21:
-            out["reason"] = "ema9_below_ema21"
         else:
-            out["reason"] = "ema21_below_ema50"
+            out["reason"] = "ema9_below_ema21"
     else:
-        out["reason"] = "bullish_alignment"
+        out["reason"] = ("bullish_alignment_ema21_below_ema50_not_veto"
+                         if e21_below_e50 else "bullish_alignment")
     return out
 
 
@@ -541,6 +547,7 @@ def detect(bars, market="US", bars_15m=None, account=None, risk_pct=None,
         "ema50": trend.get("ema50"),
         "trend_aligned": trend.get("aligned"),
         "ma_cluster": trend.get("ma_cluster"),
+        "ema21_below_ema50": trend.get("ema21_below_ema50"),
         "trend_reason": trend.get("reason"),
         "held_support": held_support,
         "falling_knife": falling_knife,
@@ -553,6 +560,8 @@ def detect(bars, market="US", bars_15m=None, account=None, risk_pct=None,
 
     if not trend.get("aligned"):
         out["reasons"].append("trend_not_aligned:" + str(trend.get("reason")))
+    elif trend.get("ema21_below_ema50"):
+        out["reasons"].append("ema21_below_ema50_not_veto")
     if mkt == "CN" and chase:
         out["chase_blocked"] = True
         out["reasons"].append("ashare_avoid_chase_breakout")
@@ -768,7 +777,7 @@ def apply_to_plan(result, bars, market="CN", bars_15m=None, sym=None):
         result["verdict"] = "Martin Luk 回踩"
         prev_note = result.get("note") or ""
         result["note"] = (
-            "回踩以 Martin Luk 为准：趋势排列 + 9EMA 收回/汇合，"
+            "回踩以 Martin Luk 为准：趋势底线(EMA9≥EMA21、收>EMA50) + 9EMA 收回/汇合，"
             "止损 %s（%s）。旧均线回踩锚不再作为主买点。"
             % (round(stop, 4), setup.get("stop_basis"))
         )
