@@ -38,7 +38,7 @@
 | `litho-stock-map` | 光刻机零件标的卡位 |
 | `xinkailai-chain` | 新凯来概念分级 S/A/B/C/D（权威入库版 `references/xinkailai-chain.md`；核查口径 AGENTS §1d-4 + `gates/evidence_policy.py`） |
 | `foundry-bottleneck-2026` | AI设计平权 / 为什么卡制造 |
-| `chase-vs-pullback` | 普涨日 / D0次日追不追 |
+| `chase-vs-pullback` | 普涨日 / D0次日追不追 / **Martin Luk 回踩全局风格** |
 | `december-seasonality` | 12月传统 / 年底防守 |
 | `snowball-rumor` | 雪球 / 敲入 / 中证1000要爆吗 |
 | `data-sources` | 取数失败 / 量纲 / 竞价 / 历史新高（DS-1~15） |
@@ -103,6 +103,10 @@
 32. **低吸位置 = 开盘下探带 + 上升趋势回测（2026-12-25 老罗定，工具 `gates/dip_buy.py`，单测 `tests/test_dip_buy.py`）**：**低吸折价锚 = 从开盘价开始的下探幅度 `(O−L)/O`，与 MA5 无关**（撤回「破MA5幅度」「MA5临界价−2%」）；**分位数 P ≠ 成交概率**：挂 O×(1−d%) 的成交率 = 开盘下探≥d% 的交易日占比（P50→50%/P75→25%/P90→10%）。**回测口径**：前一日收盘双均线 P1/P2（或仅 P1）判上升趋势 ⇒ 无前视；L≤buy 成交；买入到收盘 ret<−1% 失败、ret≥−1% 成功。实测 600801 最佳开盘−2.0%(成功率84.1%/P1口径87.0%，成交率33~35%)、603127 最佳−2.5%(80.2%/P1口径77.1%，成交率43~45%)。止损放开盘下探 P90/max 之外、只认收盘则注明盘中不认。细则 `execution-discipline`。
 
 33. **主引擎买入档位接入回测（2026-12-25 老罗定，代码 `battle_analyze.py` + `report_render.py` + `gates/dip_buy.py`）**：推荐买入档位不许「无回测数据、可执行性差」。`dip_backtest_of()` 桥接上升趋势回测（fail-closed）；`attach_dip_bt()` 给 `odds` 全矩阵每档附 `dip_bt`（成交率/成功率/均值/最差/样本区间）；`_pick_recommend_cn` 打分 `r1×ar` → `r1×ar×win_rate/100`（无回测回退旧口径）；顶层输出 `dip_backtest` + `dip_plan`（默认次日开盘价 −1.5% 买一半、−2.0% 稳住再买一半，基准=当日开盘价、非昨收/非MA5）；HTML 首屏 KPI 与模式行均显示回测证据（wait 态同样可见）。单测 `tests/test_dip_bt_engine.py`。细则 `execution-discipline`。
+
+34. **收盘全链路不筛筹码面（2026-12-30 老罗定）**：② `scr_sweep.py` 焊死 `--no-chip`，只跑开仓闸门（威科夫+双均线），不再输出/解读 `scr.state/allow_new/scr90/main_cost`；回复禁写「筹码状态」「离主成本%」、禁单列筹码否票。代价＝`main_cost` 缺失 ⇒ `filters.py` 高位闸返回「待核」不出局，高位由 R≥1.5 + 买区闸 + 板块 L1/L2 承担。细则 `pool-and-reports` §G。
+
+35. **完全走 Martin Luk 交易风格（2026-12-30 老罗定，全局）**：回踩日线 EMA9 → 15m K 收盘站回 EMA9 → **entry = 突破该根 15m 收回 K 的高点，stop = 该根 15m 收回 K 的最低点**，不回退日线收当 entry、不放到更早回踩低点；配套 `EMA21<EMA50` 不作否决（仅降级提示），`EMA9≥EMA21` 且收>EMA50 仍硬闸。主引擎 `battle_analyze.py` pullback 分支已按美股交易日切片接入 15m（降级链 Yahoo→雪球→东财，全败 fail-closed）。细则 `chase-vs-pullback` §五。
 
 ## 记忆维护
 
