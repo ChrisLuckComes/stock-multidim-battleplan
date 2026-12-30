@@ -1768,10 +1768,20 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
             }
 
     # 2) rule123 结构判定（走 evaluate，与 CLI 完全同源）
+    # 美股 pullback 15m 收回确认：一次取数，按回踩所属美股交易日切片后透传 plan_entry 与 attach_to_analysis。
+    pullback_bars_15m = None
+    if is_us:
+        try:
+            from gates.pullback_setup import fetch_us_15m_bars, prepare_us_15m
+            pullback_bars_15m = prepare_us_15m(bars, fetch_us_15m_bars(code))
+        except Exception as e:                    # noqa: BLE001
+            notes_all.append("回踩15m取数失败：%s" % e)
+        if not pullback_bars_15m:
+            notes_all.append("回踩15m取数失败或为空：保持 pending_15m，不回退日线收")
     tmp = os.path.join(tempfile.gettempdir(), "battle_%s.json" % code)
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(market_data, f, ensure_ascii=False, default=str)
-    plan = R.evaluate(code, tmp)
+    plan = R.evaluate(code, tmp, pullback_bars_15m=pullback_bars_15m)
     if not plan:
         raise SystemExit("结构判定失败：evaluate 返回空")
     # ★ 判不出买区（wait / 枢轴不足 / ERR）不是崩溃，但必须显式留痕 ——
@@ -2297,7 +2307,8 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
     # 回踩以 Martin Luk 为准：plan_entry 已接管主买点，这里同步审计字段。
     try:
         from gates.pullback_setup import attach_to_analysis as _attach_pb
-        _attach_pb(out, bars, market=("US" if is_us else "CN"))
+        _attach_pb(out, bars, market=("US" if is_us else "CN"),
+                   bars_15m=pullback_bars_15m)
     except Exception as e:                      # noqa: BLE001
         out["pullback_setup"] = {"eligible": False, "error": "%s: %s" % (
             type(e).__name__, e)}

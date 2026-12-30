@@ -6018,7 +6018,7 @@ def attach_higher_ride(result, bars):
 
 
 def plan_entry(bars, ev, sym=None, *, market_regime_enabled=False, regime_index=None,
-               ma_lifecycle_enabled=True):
+               ma_lifecycle_enabled=True, pullback_bars_15m=None):
     """公开入口：`_plan_entry_core` 的结果再套各层闸门。
 
     ★ `sym` 用于永久黑名单的**出口兜底**（CLI 已在 player入口拦截，这里防的是
@@ -6064,7 +6064,8 @@ def plan_entry(bars, ev, sym=None, *, market_regime_enabled=False, regime_index=
     # Martin Luk 回踩接管旧「回踩到哪条均线」战法。突破 / T0 不抢标。
     try:
         from gates.pullback_setup import apply_to_plan as _ml_pullback, market_of_sym
-        result = _ml_pullback(result, bars, market=market_of_sym(sym), sym=sym)
+        result = _ml_pullback(result, bars, market=market_of_sym(sym), sym=sym,
+                              bars_15m=pullback_bars_15m)
     except Exception:
         pass
     try:  # 市场状态闸门（取数失败/非A股/开关关 → 自然豁免，不阻断主流程）
@@ -6521,7 +6522,8 @@ def build_ev(bars, drop_live=False, ticker=None):
     return ev, bars, meta
 
 
-def evaluate(sym, data_file=None, eod=False, *, market_regime_enabled=False, regime_index=None):
+def evaluate(sym, data_file=None, eod=False, *, market_regime_enabled=False, regime_index=None,
+             pullback_bars_15m=None):
     bars, last_q, qmeta = get_bars(sym, data_file)
     _us = qmeta or {}                       # 美股：session/as_of/prev_close
     sym_code = str(sym).split(".")[0] if sym else ""
@@ -6537,7 +6539,8 @@ def evaluate(sym, data_file=None, eod=False, *, market_regime_enabled=False, reg
         if ev_stale is not None:
             stale_plan = plan_entry(bars_closed, ev_stale, sym,
                                     market_regime_enabled=market_regime_enabled,
-                                    regime_index=regime_index)
+                                    regime_index=regime_index,
+                                    pullback_bars_15m=pullback_bars_15m)
     # 盘中未收盘：默认禁止 recommend（量能不可判）；--eod 丢弃末根
     live = is_live_bar(bars, market=market)
     drop_live = bool(eod or False)
@@ -6550,7 +6553,8 @@ def evaluate(sym, data_file=None, eod=False, *, market_regime_enabled=False, reg
         # 不走这里 —— 那条路径给得出可执行结构，见下方「盘中口径」段。
         plan = plan_entry(bars, ev, sym,
                            market_regime_enabled=market_regime_enabled,
-                           regime_index=regime_index)
+                           regime_index=regime_index,
+                           pullback_bars_15m=pullback_bars_15m)
         plan["recommend"] = False
         plan["verdict"] = "盘中数据未收盘，量能不可判"
         plan["note"] = (
@@ -6583,7 +6587,8 @@ def evaluate(sym, data_file=None, eod=False, *, market_regime_enabled=False, reg
 
     plan = plan_entry(bars, ev, sym,
                        market_regime_enabled=market_regime_enabled,
-                       regime_index=regime_index)
+                       regime_index=regime_index,
+                       pullback_bars_15m=pullback_bars_15m)
     setup = plan["setup"]
     recommend = plan["recommend"]
     note = plan["note"]

@@ -348,6 +348,39 @@ def detect_us_15m_reclaim(bars_15m, ema9):
     return out
 
 
+def fetch_us_15m_bars(sym, range_="5d"):
+    """美股 15m bars（Yahoo，北京时间时间戳）；不经过 gates.us_short 避免额外时区依赖。
+
+    失败返回 []，由调用方 fail-closed（保持 pending_intraday，不回退日线收当 entry）。
+    """
+    try:
+        bars, _spot, _meta = R.bars_from_yahoo_min(
+            str(sym).upper().split(".")[0], interval="15m", range_=range_)
+        return bars or []
+    except Exception:
+        return []
+
+
+def prepare_us_15m(bars, bars_15m, dip_date=None):
+    """把多日 15m bars 按「日线回踩所属美股交易日」切成单日段。
+
+    Yahoo 15m 时间戳是北京时间，冬令时一个美股交易日跨 22:30~次日 05:00，
+    不能按北京日期前缀切；用 probe_intraday.us_trade_date 归美股交易日。
+    回踩日取法与 _recent_dip_below_ema9 一致：优先当日跌破，否则最近 5 根内最后一次跌破。
+    """
+    if not bars_15m or not bars:
+        return []
+    if dip_date is None:
+        e9s, _ = _ema_pair(bars)
+        dip_i, _, _ = _recent_dip_below_ema9(bars, e9s)
+        dip_date = bars[dip_i].get("d") if dip_i is not None else bars[-1].get("d")
+    if not dip_date:
+        return []
+    from probe_intraday import us_trade_date
+    td = str(dip_date)[:10]
+    return [b for b in bars_15m if us_trade_date(b.get("d")) == td]
+
+
 def detect(bars, market="US", bars_15m=None, account=None, risk_pct=None,
            cash=None, setup="primary", prior_exit=None):
     """末日回踩判定。market=US/CN。prior_exit 用于再入场审计。"""
@@ -357,6 +390,8 @@ def detect(bars, market="US", bars_15m=None, account=None, risk_pct=None,
         "rule": "pullback_setup",
         "market": mkt,
         "date": bars[-1].get("d") if bars else None,
+        "dip_date": None,
+        "dip_index": None,
         "signal": False,
         "eligible": False,
         "reentry_ok": False,
@@ -401,6 +436,8 @@ def detect(bars, market="US", bars_15m=None, account=None, risk_pct=None,
     }
     e9s, e21s = _ema_pair(bars)
     dip_i, dip_low, today_dip = _recent_dip_below_ema9(bars, e9s)
+    out["dip_index"] = dip_i
+    out["dip_date"] = bars[dip_i].get("d") if dip_i is not None else None
     close = float(bars[-1]["c"])
     last = bars[-1]
     ema9 = conf["ema9"]
@@ -667,7 +704,14 @@ def apply_to_plan(result, bars, market="CN", bars_15m=None, sym=None):
             % (round(stop, 4), setup.get("stop_basis"))
         )
         if prev_note:
-            result["note"] = result["note"] + "｜" + prev_note
+            # 重判（15m 接入）时避免把旧 Martin Luk 前缀再拼一遍，保留其余原始 note。
+            if prev_note.startswith("回踩以 Martin Luk 为准"):
+                parts = prev_note.split("｜", 1)
+                extra = parts[1] if len(parts) > 1 else ""
+            else:
+                extra = prev_note
+            if extra:
+                result["note"] = result["note"] + "｜" + extra
         sp = dict(result.get("stop_plan") or {})
         sp["struct"] = round(stop, 4)
         sp["hard"] = round(stop, 4)
@@ -709,6 +753,9 @@ def attach_to_analysis(analysis, bars, market=None, bars_15m=None):
         setup_name = "secondary"
     plan = (analysis or {}).get("plan")
     if isinstance(plan, dict) and plan.get("pullback_authority") == "martin_luk":
+        # plan 已有 15m 判定则不沿用日线结果；传入 bars_15m 时重判并同步 plan 买点/止损。
+        if bars_15m:
+            apply_to_plan(plan, bars, market=mkt, bars_15m=bars_15m)
         payload = plan.get("pullback_setup") or detect(
             bars, market=mkt, bars_15m=bars_15m,
             account=meta.get("account"),
