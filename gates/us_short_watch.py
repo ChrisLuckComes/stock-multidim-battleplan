@@ -45,7 +45,9 @@ except Exception:
     pass
 
 from gates.us_short import (etf_from_underlying, load_reverse_etf,   # noqa: E402
-                            STRUCT_STOP_ATR)
+                            STRUCT_STOP_ATR, DEFAULT_SLEEP_CUTOFF_ET,
+                            DEFAULT_15M_RISK_PCT, FLATTEN_NOTE,
+                            build_15m_exec_plan, fetch_15m_bars)
 # ★ 2026-11-16：夜盘现价统一校准（Tiingo 24x5）；日线 bars 不碰，只换 spot。
 from gates.us_overnight import refine_night_spot               # noqa: E402
 from levels import levels_from_bars                                # noqa: E402
@@ -95,7 +97,7 @@ def _bounce_rejected(last, cands, zone_low=None, zone_high=None):
     return None
 
 
-def one_card(sym, pairs, allow_night=True):
+def one_card(sym, pairs, allow_night=True, cutoff_et=None):
     """单票决策卡。返回 dict（任何异常都收敛成 error 字段，不中断整屏）。
 
     `allow_night=False`（--asof 回放）禁用夜盘实时价，避免实时报价污染历史窗口。
@@ -225,7 +227,28 @@ def one_card(sym, pairs, allow_night=True):
         "bounce_rejected": _bounce_rejected(
             last, main_cands, zone_low=zone_low, zone_high=zone_high),
         "signal": None, "etf": None,
+        "m15_exec": None,
     }
+    cutoff = cutoff_et or DEFAULT_SLEEP_CUTOFF_ET
+    try:
+        import account_config as AC
+        acct = float(AC.load().get("us_account") or 5000)
+    except Exception:
+        acct = 5000.0
+    etf_ref_px = None
+    pair = pairs.get(sym, {})
+    try:
+        m15_bars = fetch_15m_bars(sym)
+        card["m15_exec"] = build_15m_exec_plan(
+            sym, pl, bars_15m=m15_bars, cutoff_et=cutoff,
+            live_px=live, account=acct, risk_pct=DEFAULT_15M_RISK_PCT,
+            lev=float(pair.get("lev") or 2.0),
+            etf_entry=None, cash=acct)
+    except Exception as e:
+        card["m15_exec"] = {
+            "state": "no_data", "reason": "15m 取数失败：%s" % e,
+            "flatten_note": FLATTEN_NOTE, "cutoff_et": cutoff,
+        }
     if sig:
         card["signal"] = {
             "date": sig["date"], "templates": sig.get("templates"),
@@ -275,11 +298,25 @@ def one_card(sym, pairs, allow_night=True):
         try:
             eb, _s, _m = R.bars_from_us(etf_code)
             etf_ref = eb[-1]["c"]
+            etf_ref_px = _s or etf_ref
             und_day = str(last.get("d") or "")[:10]
             etf_day = str(eb[-1].get("d") or "")[:10]
             card["etf"] = {"code": etf_code, "lev": lev, "ref": etf_ref,
                            "ref_date": etf_day, "und_date": und_day,
                            "quote_basis": bool(etf_ref) and bool(und_day) and und_day == etf_day}
+            m15 = card.get("m15_exec") or {}
+            if m15.get("state") == "confirmed" and m15.get("entry") and m15.get("stop"):
+                from gates.us_short import size_short_etf_fixed_risk
+                und_ref = card.get("ref_close") or live
+                etf_entry = etf_from_underlying(
+                    m15["entry"], und_ref, etf_ref, lev)
+                m15["etf_entry"] = etf_entry
+                m15["etf_stop"] = etf_from_underlying(
+                    m15["stop"], und_ref, etf_ref, lev)
+                m15["size"] = size_short_etf_fixed_risk(
+                    acct, DEFAULT_15M_RISK_PCT, m15["entry"], m15["stop"],
+                    lev, etf_entry=etf_entry, cash=acct)
+                card["m15_exec"] = m15
             if sig:
                 ref = lv["last_close"]
                 card["etf"].update({
@@ -410,6 +447,28 @@ def _verdict(c):
         lad = c.get("rr_ladder") or []
         gate = [x for x in lad if abs(x[0] - MIN_RR_NOW) < 1e-9 and x[1] is not None]
         at_gate = bool(gate and close is not None and close >= gate[0][1])
+    m15 = c.get("m15_exec") or {}
+    m15_state = m15.get("state")
+    if m15_state == "cutoff":
+        return "盯盘", (m15.get("reason") or "已过截止，不再开新仓") + "｜" + FLATTEN_NOTE
+    if m15_state in ("wait_zone", "wait_reject", "no_data", "gap_above", "invalid_zone"):
+        label = {
+            "wait_zone": "推荐·等到位",
+            "wait_reject": "推荐·等15m受阻",
+            "no_data": "推荐·等15m受阻",
+            "gap_above": "不推荐",
+            "invalid_zone": "不推荐",
+        }[m15_state]
+        why = m15.get("reason") or m15_state
+        if label == "不推荐":
+            return label, why
+        return label, why + "｜" + FLATTEN_NOTE
+    if m15_state == "confirmed":
+        tier = "推荐(优先)" if (age is not None and age <= 10) else "推荐"
+        sz = m15.get("size") or {}
+        return tier, ("15m 受阻已确认（可空）入场 %.2f 止损 %.2f ETF %s 股｜%s"
+                      % (m15.get("entry") or 0.0, m15.get("stop") or 0.0,
+                         sz.get("etf_shares") or 0, FLATTEN_NOTE))
     if not at_gate:
         tier += "·等到位"
     elif c.get("bounce_rejected") is False:
@@ -571,6 +630,11 @@ def brief_line(c):
                    % (e["code"], etf_from_underlying(dp["trig_px"], ref, er, lev),
                       dp["stop_ref"] or 0))
         out.append("            ②b 深跌反抽：%s%s" % (dp["note"], etx))
+    m15 = c.get("m15_exec") or {}
+    if m15:
+        out.append("            ③b 15m：%s — %s｜%s"
+                   % (m15.get("state"), m15.get("reason") or "",
+                      m15.get("flatten_note") or FLATTEN_NOTE))
     # ④ 旁证一行
     ctx = c.get("ctx_name") or "无"
     age = (c.get("signal") or {}).get("ctx_age")
@@ -649,6 +713,20 @@ def line(c):
         out.append("   ③ 落地  : 无反向ETF映射 ⇒ 无法落地")
     elif e.get("error"):
         out.append("   ③ 落地  : %s 取数失败（%s）" % (e["code"], e["error"]))
+    m15 = c.get("m15_exec") or {}
+    if m15:
+        out.append("   ③b 15m执行: %s — %s" % (m15.get("state"), m15.get("reason") or ""))
+        if c.get("zone_low") is not None and c.get("zone_high") is not None:
+            out.append("            盯盘区 [%.2f, %.2f]  结构止损仅作次选参考"
+                       % (c["zone_low"], c["zone_high"]))
+        if m15.get("state") == "confirmed":
+            sz = m15.get("size") or {}
+            out.append("            可空 入场 %.2f  止损 %.2f（15m高+0.1%%）  ETF买 %s  止损 %s  股数 %s"
+                       % (m15.get("entry") or 0.0, m15.get("stop") or 0.0,
+                          ("%.4g" % m15["etf_entry"]) if m15.get("etf_entry") else "—",
+                          ("%.4g" % m15["etf_stop"]) if m15.get("etf_stop") else "—",
+                          sz.get("etf_shares") or 0))
+        out.append("            " + (m15.get("flatten_note") or FLATTEN_NOTE))
     # ④ 结论
     out.append("   ④ 结论  : %s — %s" % (v, c.get("verdict_reason") or ""))
     return "\n".join(out)
@@ -670,6 +748,9 @@ def actionable(c):
     #   计划/盯盘照常展示（可用性优先），只是不背书为可执行。
     if not c.get("quote_fresh", True):
         return False
+    m15 = c.get("m15_exec") or {}
+    if m15 and m15.get("state") != "confirmed":
+        return False
     v = str(c.get("verdict") or "")
     return v in ("推荐", "推荐(优先)")
 
@@ -683,6 +764,8 @@ def main():
                     help="★ 纯文本摘要（贴进对话用）：每票一段，去掉装饰线")
     ap.add_argument("--asof", action="store_true",
                     help="历史复盘：禁用夜盘实时价（防实时报价污染历史窗口）")
+    ap.add_argument("--cutoff", default=DEFAULT_SLEEP_CUTOFF_ET,
+                    help="睡前平仓截止（美东 HH:MM，默认 13:00）")
     a = ap.parse_args()
 
     raw_syms = [s.upper() for s in a.symbols] if a.symbols else load_pool(a.pool)
@@ -691,7 +774,8 @@ def main():
     if skipped:
         print("已排除做空观察池: " + ",".join(skipped))
     pairs = load_reverse_etf()
-    cards = [one_card(s, pairs, allow_night=not a.asof) for s in syms]
+    cards = [one_card(s, pairs, allow_night=not a.asof, cutoff_et=a.cutoff)
+             for s in syms]
     # ★ 夜盘数据横幅：有实时价=合成参考（非可成交盘口）；无=静态价，全部降级为计划
     _stale = [c for c in cards if not c.get("error") and not c.get("quote_fresh", True)]
     if _stale:
