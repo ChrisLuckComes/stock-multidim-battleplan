@@ -1772,8 +1772,14 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
     pullback_bars_15m = None
     if is_us:
         try:
-            from gates.pullback_setup import fetch_us_15m_bars, prepare_us_15m
-            pullback_bars_15m = prepare_us_15m(bars, fetch_us_15m_bars(code))
+            from gates.pullback_setup import fetch_us_15m_bars_ex, prepare_us_15m
+            m15_raw, m15_src, m15_errs = fetch_us_15m_bars_ex(code)
+            if m15_src:
+                notes_all.append("回踩15m源：%s%s" % (
+                    m15_src, ("（降级：" + ",".join(m15_errs) + "）") if m15_errs else ""))
+            elif m15_errs:
+                notes_all.append("回踩15m取数失败：%s" % ",".join(m15_errs))
+            pullback_bars_15m = prepare_us_15m(bars, m15_raw)
         except Exception as e:                    # noqa: BLE001
             notes_all.append("回踩15m取数失败：%s" % e)
         if not pullback_bars_15m:

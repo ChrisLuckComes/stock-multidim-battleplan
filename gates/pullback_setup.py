@@ -348,17 +348,86 @@ def detect_us_15m_reclaim(bars_15m, ema9):
     return out
 
 
-def fetch_us_15m_bars(sym, range_="5d"):
-    """美股 15m bars（Yahoo，北京时间时间戳）；不经过 gates.us_short 避免额外时区依赖。
+def bars_from_xueqiu_15m(sym, count=120, timeout=6):
+    """雪球美股原生 15m OHLCV（北京时间，bar 开始时间，与 Yahoo 口径对齐）。
 
-    失败返回 []，由调用方 fail-closed（保持 pending_intraday，不回退日线收当 entry）。
+    雪球返回时间戳为 bar **结束**时间，统一减 15 分钟；先访问首页取 cookie。
+    实测 2026-12-30：Yahoo 直连 403、东财 push2his 502 时雪球可用。
+    失败 raise，由 fetch_us_15m_bars_ex 降级捕获。
     """
+    import datetime
+    import http.cookiejar
+    import json as _json
+    import time
+    import urllib.request
+
+    s = str(sym).upper().split(".")[0]
+    ua = {"User-Agent": "Mozilla/5.0", "Referer": "https://xueqiu.com/"}
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
     try:
-        bars, _spot, _meta = R.bars_from_yahoo_min(
-            str(sym).upper().split(".")[0], interval="15m", range_=range_)
-        return bars or []
+        opener.open(urllib.request.Request("https://xueqiu.com/", headers=ua),
+                    timeout=timeout).read()
     except Exception:
-        return []
+        pass
+    url = ("https://stock.xueqiu.com/v5/stock/chart/kline.json"
+           f"?symbol={s}&begin={int(time.time() * 1000)}"
+           f"&period=15m&type=before&count=-{int(count)}&indicator=kline")
+    with opener.open(urllib.request.Request(url, headers=ua), timeout=timeout) as r:
+        j = _json.loads(r.read().decode("utf-8", "ignore"))
+    d = j.get("data") or {}
+    cols = d.get("column") or []
+    idx = {c: i for i, c in enumerate(cols)}
+    need = ("timestamp", "open", "high", "low", "close")
+    if not d.get("item") or not all(k in idx for k in need):
+        raise RuntimeError("雪球 15m 无数据")
+    bars = []
+    vol_i = idx.get("volume")
+    for row in d["item"]:
+        ts = row[idx["timestamp"]]
+        if ts is None:
+            continue
+        # 雪球时间戳 = bar 结束时间（北京），减 15 分钟对齐 Yahoo 的开始时间口径
+        dt = datetime.datetime.fromtimestamp(ts / 1000.0) - datetime.timedelta(minutes=15)
+        bars.append({
+            "d": dt.strftime("%Y-%m-%d %H:%M"),
+            "o": float(row[idx["open"]]), "h": float(row[idx["high"]]),
+            "l": float(row[idx["low"]]), "c": float(row[idx["close"]]),
+            "v": float(row[vol_i] or 0) if vol_i is not None else 0.0,
+        })
+    bars.sort(key=lambda b: b["d"])
+    if not bars:
+        raise RuntimeError("雪球 15m 解析为空")
+    return bars
+
+
+def fetch_us_15m_bars_ex(sym, range_="5d"):
+    """美股 15m 多源降级：Yahoo → 雪球 → 东财；返回 (bars, source, errs)。
+
+    全失败返回 ([], None, errs)，由调用方 fail-closed
+    （保持 pending_intraday，不回退日线收当 entry）。
+    """
+    s = str(sym).upper().split(".")[0]
+    errs = []
+    for name, fn in (
+        ("yahoo", lambda: R.bars_from_yahoo_min(
+            s, interval="15m", range_=range_)[0]),
+        ("xueqiu", lambda: bars_from_xueqiu_15m(s)),
+        ("eastmoney", lambda: R.bars_from_em_us(s, klt=15, lmt=130)[0]),
+    ):
+        try:
+            bars = fn()
+            if bars:
+                return bars, name, errs
+            errs.append("%s=empty" % name)
+        except Exception as e:                    # noqa: BLE001
+            errs.append("%s=%s" % (name, type(e).__name__))
+    return [], None, errs
+
+
+def fetch_us_15m_bars(sym, range_="5d"):
+    """美股 15m bars（北京时间时间戳，多源降级）；失败返回 []。"""
+    return fetch_us_15m_bars_ex(sym, range_=range_)[0]
 
 
 def prepare_us_15m(bars, bars_15m, dip_date=None):

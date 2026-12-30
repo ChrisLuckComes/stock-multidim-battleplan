@@ -105,4 +105,54 @@ def test_fetch_us_15m_bars_fail_closed(monkeypatch):
     def _boom(*args, **kwargs):
         raise RuntimeError("Yahoo 403")
     monkeypatch.setattr(R, "bars_from_yahoo_min", _boom)
+    monkeypatch.setattr(PB, "bars_from_xueqiu_15m", _boom)
+    monkeypatch.setattr(R, "bars_from_em_us", _boom)
     assert PB.fetch_us_15m_bars("UAL") == []
+    bars, src, errs = PB.fetch_us_15m_bars_ex("UAL")
+    assert bars == [] and src is None and len(errs) == 3
+
+
+def test_fetch_us_15m_bars_ex_falls_back_to_xueqiu(monkeypatch):
+    def _boom(*args, **kwargs):
+        raise RuntimeError("Yahoo 403")
+    fake = [{"d": "2026-12-29 22:45", "o": 107.6, "h": 107.57,
+             "l": 106.926, "c": 107.57, "v": 100}]
+    monkeypatch.setattr(R, "bars_from_yahoo_min", _boom)
+    monkeypatch.setattr(PB, "bars_from_xueqiu_15m", lambda *a, **k: fake)
+    bars, src, errs = PB.fetch_us_15m_bars_ex("UAL")
+    assert bars == fake and src == "xueqiu" and errs == ["yahoo=RuntimeError"]
+
+
+def test_bars_from_xueqiu_15m_shifts_end_to_start(monkeypatch):
+    import datetime
+    import json
+    import urllib.request
+
+    end_ms = int(datetime.datetime(2026, 12, 29, 23, 0).timestamp() * 1000)
+    payload = {"data": {
+        "column": ["timestamp", "volume", "open", "high", "low", "close"],
+        "item": [[end_ms, 46434, 106.9686, 107.57, 106.926, 107.57]],
+    }}
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps(payload).encode("utf-8")
+
+    class _Opener:
+        def __init__(self, *a, **k):
+            pass
+
+        def open(self, *a, **k):
+            return _Resp()
+
+    monkeypatch.setattr(urllib.request, "build_opener", _Opener)
+    bars = PB.bars_from_xueqiu_15m("UAL")
+    assert len(bars) == 1
+    assert bars[0]["d"] == "2026-12-29 22:45"   # 结束 23:00 → 开始 22:45，对齐 Yahoo
+    assert bars[0]["h"] == 107.57 and bars[0]["l"] == 106.926
