@@ -2568,6 +2568,19 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
             "hard_gate": False,
             "line": "赢家持有（hold_winners · 2026-10-27）：未知（%s）" % e,
         }
+    # 止盈三阶段（2026-12-31）：只列价，不改 recommend、不改初始止损。
+    try:
+        from gates.take_profit import from_analysis as _tp_from
+        out["take_profit"] = _tp_from(out, bars=bars)
+    except Exception as e:                      # noqa: BLE001
+        out["take_profit"] = {
+            "rule": "take_profit",
+            "date": "2026-12-31",
+            "computable": False,
+            "hard_gate": False,
+            "line": "止盈三阶段：未知（%s）" % e,
+            "lines": ["止盈三阶段：未知（%s）" % e],
+        }
     # ★ ATR 延伸（atr_extension，2026-11-06）：A股/美股多头共用。
     #   extension=(已完成日线收盘−MA50)/ATR14(Wilder)。≥7 禁开新多（价位仍可见）；
     #   持仓 6/7/8 分级减仓留 runner。不是做空信号；不收紧结构止损。
@@ -2823,6 +2836,10 @@ def summarize(r):
             _hw = None
     if isinstance(_hw, dict) and _hw.get("line"):
         L.append(" " + _hw["line"])
+    _tp = r.get("take_profit")
+    if isinstance(_tp, dict):
+        for _ln in (_tp.get("lines") or ([_tp["line"]] if _tp.get("line") else [])):
+            L.append(" " + _ln)
     _ext = r.get("atr_extension")
     if isinstance(_ext, dict) and _ext.get("line"):
         L.append(" " + _ext["line"])

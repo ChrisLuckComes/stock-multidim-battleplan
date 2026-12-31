@@ -678,6 +678,7 @@ def build_plan_rows(a):
     out = [
         ("结构止损", "<b>%s</b>（%s · 收盘破）" % (num(z.get("struct_stop")), esc(z.get("struct_anchor")))),
         ("赢家持有", esc(_hold_sentence(a))),
+        ("止盈三阶段", "<br>".join(esc(x) for x in _tp_lines(a))),
         ("ATR延伸", esc(_ext_sentence(a))),
         ("硬止损", "<b>%s</b>（%s · 盘中触价）" % (num(z.get("hard_stop")), esc(z.get("hard_anchor")))),
         # ★ 2026-10-13 老罗定：T1 短均线多头排列的主卖点是「动态」的 —— 三短均线多头排列
@@ -1056,7 +1057,7 @@ def build_exec(a, n):
         _tgt2 = ("目标2 / 远端墙", "封死无有效目标位；远端墙 <b>%s</b> 仅作参考阻力"
                  % num(_wall) if _wall else "封死无有效目标位")
     elif _t1 is not None or _t2 is not None:
-        _tgt1 = ("目标1", "<b>%s</b>（到达减 1/3~1/2，止损上移到成本或均线）" % num(_t1))
+        _tgt1 = ("目标1", "<b>%s</b>（赔率参照，不是卖点。第一次卖出看止盈三阶段的 +3R~+5R，只减 10%%~15%%）" % num(_t1))
         _tgt2 = ("目标2 / 远端墙", "%s / %s" % (num(_t2), num(_wall)))
     else:
         _ref = []
@@ -1161,6 +1162,16 @@ def _hold_sentence(a):
             "收盘破才离场。")
 
 
+def _tp_lines(a):
+    """止盈三阶段。旧 analysis 没有该键时提示重跑，不在报告层重算。"""
+    block = a.get("take_profit") if isinstance(a.get("take_profit"), dict) else None
+    if block and block.get("lines"):
+        return list(block["lines"])
+    if block and block.get("line"):
+        return [block["line"]]
+    return ["止盈三阶段：本次分析未写入，重跑引擎后列出 +1.5R / 保本 / +3R~+5R。"]
+
+
 def _ext_sentence(a):
     """ATR 延伸一行。旧 analysis 没有该键时按 struct/meta 现算。"""
     block = a.get("atr_extension") if isinstance(a.get("atr_extension"), dict) else None
@@ -1212,6 +1223,7 @@ def build_summary(a, n):
         ("止损", "结构 %s（收盘破） / 硬 %s（盘中）"
          % (num(z.get("struct_stop")), num(z.get("hard_stop")))),
         ("赢家持有", esc(_hold_sentence(a))),
+        ("止盈三阶段", "<br>".join(esc(x) for x in _tp_lines(a))),
         ("ATR延伸", esc(_ext_sentence(a))),
         ("目标", "t1 %s / 远端 %s / ATH %s"
          % (num(a["targets"].get("t1")), num(a["targets"].get("wall_far")),
