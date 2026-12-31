@@ -63,18 +63,43 @@ import top_judgment as TS_TOP    # noqa: E402  顶部形态判断（几何形态
 import ash_market  # noqa: E402  涨跌幅唯一真源：北交所 30% / 双创 20% / 主板 10%
 
 
-def fetch_json_nasdaq(url, timeout=20, retries=2):
+# ★ 2026-12-31（老罗：「调短，不要傻等」）：Nasdaq 超时 20s×2 重试 ⇒ 单票两档×historical+info
+#   真断网时白等 160s+（us_short_watch 6 票 = 8 分半全挂）。改 8s / 1 次 + 连续 3 次失败熔断 300s。
+NASDAQ_TIMEOUT = 8
+NASDAQ_RETRIES = 1
+NASDAQ_FAIL_LIMIT = 3
+NASDAQ_COOLDOWN = 300
+_NASDAQ_FAIL_STREAK = 0
+_NASDAQ_DOWN_UNTIL = 0.0
+
+
+def reset_nasdaq_breaker():
+    """清熔断状态（单测用）。"""
+    global _NASDAQ_FAIL_STREAK, _NASDAQ_DOWN_UNTIL
+    _NASDAQ_FAIL_STREAK = 0
+    _NASDAQ_DOWN_UNTIL = 0.0
+
+
+def fetch_json_nasdaq(url, timeout=NASDAQ_TIMEOUT, retries=NASDAQ_RETRIES):
     """Nasdaq 官方 API 需要完整浏览器头 + Referer，否则 403。"""
+    global _NASDAQ_FAIL_STREAK, _NASDAQ_DOWN_UNTIL
+    if time.time() < _NASDAQ_DOWN_UNTIL:
+        raise RuntimeError("nasdaq 熔断冷却中（跳过，直接交给下一源）")
     last = None
     for n in range(retries):
         try:
             req = urllib.request.Request(url, headers=NASDAQ_HEADERS)
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.loads(r.read().decode("utf-8", "ignore"))
+                j = json.loads(r.read().decode("utf-8", "ignore"))
+                _NASDAQ_FAIL_STREAK = 0          # 成功即清零
+                return j
         except Exception as e:
             last = e
             if n + 1 < retries:
                 time.sleep(0.3 * (n + 1))
+    _NASDAQ_FAIL_STREAK += 1
+    if _NASDAQ_FAIL_STREAK >= NASDAQ_FAIL_LIMIT:
+        _NASDAQ_DOWN_UNTIL = time.time() + NASDAQ_COOLDOWN
     raise last
 
 
