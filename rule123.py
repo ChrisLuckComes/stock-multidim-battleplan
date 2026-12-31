@@ -392,6 +392,25 @@ def bars_from_em_us(sym, klt=101, lmt=130):
     return bars, None, {"session": "", "as_of": None, "prev_close": None}
 
 
+def bars_from_sina_us(sym):
+    """新浪美股日 K 兜底（2026-12-31 加）。
+
+    背景：`bars_from_us` 原链 nasdaq → 东财 → Yahoo(+stooq) 三源会**同时全灭**
+    —— 实测 2026-12-31 盘前：nasdaq 超时/断连、东财不识别美股前缀（105/106 均无）、
+    Yahoo 403 且 stooq 无数据 ⇒ us_short_watch 6 只票跑 8.5 分钟 0 结果，
+    输出「今日可做空（无）」是假的空。
+    新浪 jsonp 日 K 当天可用，且 `fetch_market.fetch_us_sina` 已有实现、不重写第二份。
+    """
+    import fetch_market as _fm
+    d = _fm.fetch_us_sina(sym)
+    bars = d.get("bars") or []
+    if len(bars) < 2:
+        raise RuntimeError("sina 未返回 %s 日线" % sym)
+    meta = {"session": d.get("session") or "", "as_of": d.get("as_of"),
+            "prev_close": bars[-1]["c"], "source": "sina"}
+    return bars, d.get("spot"), meta
+
+
 # ── 代理（2026-09-21 重写：默认不探、不用）──
 # ★ 原实现在 _proxy_list() 里硬编码去连 127.0.0.1:7897 / 7890 / 7891 / 10809 / 1080，
 #   **且没有直连兜底**。这等于脚本反复去连代理客户端（Clash / Clash Verge 的默认端口
@@ -752,7 +771,7 @@ def _us_split_adjust(bars):
 
 
 def bars_from_us(sym):
-    """美股取数：Nasdaq（带盘前/市场状态）→ 东财 http → Yahoo（含 stooq 兜底）。
+    """美股取数：Nasdaq（带盘前/市场状态）→ 东财 http → Yahoo（含 stooq 兜底）→ 新浪日K。
     统一返回 (bars, spot, meta)。
 
     ★ 2026-10-22：返回前经 refine_us_spot —— 按美东墙钟取「当前时段」现价
@@ -763,7 +782,8 @@ def bars_from_us(sym):
     errs = []
     for name, fn in (("nasdaq", bars_from_nasdaq),
                      ("eastmoney", bars_from_em_us),
-                     ("yahoo", bars_from_yahoo)):
+                     ("yahoo", bars_from_yahoo),
+                     ("sina", bars_from_sina_us)):
         try:
             out = fn(sym)
         except Exception as e:

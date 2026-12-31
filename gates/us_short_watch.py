@@ -783,7 +783,7 @@ def main():
               "下方结论降为**计划/盯价**，不得按当前价进出。"
               "配 TIINGO_TOKEN 或等 04:00 ET 盘前再判。"
               % (_stale[0].get("quote_note") or "数据陈旧", len(_stale)))
-    _live = [c for c in cards if c.get("night_quote", {}).get("source") == "tiingo_24x5"]
+    _live = [c for c in cards if (c.get("night_quote") or {}).get("source") == "tiingo_24x5"]
     if _live:
         print("ℹ 夜盘实时参考价已接入（Tiingo 24x5 合成派生，非可成交盘口；"
               "按券商 BOATS 盘口校准）：%s"
@@ -820,10 +820,13 @@ def main():
             a = (c.get("signal") or {}).get("ctx_age")
         return a if a is not None else 9999
     ok.sort(key=_age_key)
-    # 今日盯盘：背景仍有效（下跌波段中）但结构空点 RR 暂未达标 ⇒ 等更好入场位
-    watch = [c for c in cards if c.get("ctx_alive") and
-             (c.get("verdict") == "不推荐"
-              or "等到位" in str(c.get("verdict") or ""))]
+    # 今日盯盘：背景仍有效（下跌波段中）但今天还不能挂单 ⇒ 等更好入场位 / 等 15m 受阻确认
+    #   ★ 2026-12-31：原条件只收 verdict=="不推荐" 或含"等到位"，
+    #     「推荐·等15m受阻」(wait_reject / no_data) 两个既不进可做空（m15 未 confirmed）
+    #     也不进盯盘 ⇒ 6 只票两榜皆空、从屏幕上整体消失。改成「背景仍活且不在可做空清单」
+    #     = 全部留在盯盘，并打印各自 verdict 与理由。
+    watch = [c for c in cards if c.get("ctx_alive") and c not in ok]
+    watch.sort(key=_age_key)
     print("=" * 118)
     print("【今日可做空】%s" % ("、".join(
         "%s→%s" % (c["sym"], (c.get("etf") or {}).get("code")) for c in ok)
@@ -846,8 +849,9 @@ def main():
     print("【今日盯盘】%s" % ("、".join("%s(%s第%s根)" % (c["sym"], c["ctx_name"], c["ctx_age"])
                                        for c in watch) if watch else "（无）"))
     for c in watch:
-        print("  %-6s %s｜%s｜背景成立但结构空点 RR 暂不足，等更好入场位（背景越新越优先）"
-              % (c["sym"], c["ctx_name"], c["ctx_grade"]))
+        print("  %-6s %s｜%s｜%s — %s"
+              % (c["sym"], c["ctx_name"], c["ctx_grade"],
+                 c.get("verdict") or "?", (c.get("verdict_reason") or "").split("｜")[0][:46]))
     if not a.brief:
         print()
         print("纪律：① 先看背景（形态破位⇒下跌波段成立）② 背景越新越好（刚成立>早期>中段>晚期）")
