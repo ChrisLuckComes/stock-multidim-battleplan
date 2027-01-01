@@ -142,7 +142,10 @@ def _norm_records(records, start, end, kind):
                 d = _norm_date(row.get("date"))
                 o = _num(row.get("open")); c = _num(row.get("close"))
                 h = _num(row.get("high")); l = _num(row.get("low"))
+                # akshare 1.18.39 的 stock_zh_a_hist_tx 成交量列名为 amount（单位已换算成股）
                 v = _num(row.get("volume"))
+                if v is None:
+                    v = _num(row.get("amount"))
         except Exception:  # noqa: BLE001
             continue
         if not d or not (start <= d <= end):
@@ -165,7 +168,9 @@ def _raw_em(ak, code, start, end, adjust):
         # 带前缀的是指数（sh000001/sz399001…）：akshare 按 symbol 首位判市场
         # （6→1，其余→0）会把它拼成 0.000001 = 平安银行 —— 绝不能让指数走 em。
         raise ValueError("em 后端只支持 6 位股票代码：%s" % s_code)
-    df = ak.stock_zh_a_hist_em(
+    # akshare 1.18.39 起东财日线接口名为 stock_zh_a_hist（旧名 stock_zh_a_hist_em）
+    fn = getattr(ak, "stock_zh_a_hist_em", None) or getattr(ak, "stock_zh_a_hist")
+    df = fn(
         symbol=s_code, period="daily",
         start_date=_ymd8(start), end_date=_ymd8(end), adjust=_adj_key(adjust))
     if df is None or not len(df):

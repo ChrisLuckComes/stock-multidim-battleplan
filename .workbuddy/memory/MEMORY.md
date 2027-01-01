@@ -6,6 +6,7 @@
 > （扫描层/单票报告层/`battle_analyze` 推荐档三层同口径；短多 `ma_bull_align` 豁免均线）｜筹码闸已于 2026-11-25 删除
 > 本地池 `watch/watch_cn.json`｜资料库真源 database-id `eLKj7AvdWJyFmHYP6bCmku`
 > 解释器 `C:/Users/luoyu/.workbuddy/binaries/python/versions/3.13.12/python3.exe`（无 python.exe）
+> ★★ **DEV 一定已装齐依赖，禁止说「没安装」**（老罗 2027-01-01 纠正）：Bash 默认 `python` 是 WorkBuddy 内置 3.13，与 DEV 真环境不同；系统 `py -3.11` = `C:/Users/luoyunlai/AppData/Local/Programs/Python/Python311/python.exe` 装有 akshare 1.18.39 等。报告依赖/跑数据前先 `py -0p` 逐解释器核实，不得据单个 `python` 的 import 失败断言「未安装」。
 > 环境已补：pytest 9.2.0 + tzdata（2026-12-01，直接 `python3.exe -m pytest tests/ -q`）
 
 ## 主题索引（何时读 → 读哪个）
