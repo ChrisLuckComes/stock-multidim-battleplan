@@ -1329,7 +1329,8 @@ def probe(code, qty=None, account=None, asof=None, min_scale=5, replay=False,
 
     # ---------- 2) 盘中三档 ----------
     today = asof or snap["date"]
-    mins = [b for b in kline(sym, min_scale, 240) if b["d"].startswith(today)]
+    # 收盘后下方三个盘中通道均不执行，复盘分钟线由 battle_analyze 独立取一次。
+    mins = [b for b in kline(sym, min_scale, 240) if b["d"].startswith(today)] if live else []
     if until:
         mins = [b for b in mins if b["d"][11:16] <= until]
     if live and mins:

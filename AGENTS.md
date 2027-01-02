@@ -26,6 +26,8 @@
 
 ## 1. Stack / Commands
 
+- 单票主报告默认运行 `battle_analyze.py` → notes → `report_render.py` 精简版，优先看回踩、VCP、杯柄、执行和风险。精简版渲染只读分析快照，不再联网。需要全档赔率、同行、财务、评分和量价复核时给渲染器加 `--full`。已暂停战法只作观察，不可用形态标签恢复执行权限。
+
 - Language: Python 3.8+
 - 无外部付费数据源；A 股东方财富，美股 Yahoo
 - 测试：`python -m pytest test_*.py -q` 或单文件 `python test_review_fixes.py`

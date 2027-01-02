@@ -293,17 +293,20 @@ def enrich(code, basis_date=None, data_dir=None, skip=()):
         ("minesweep", "扫雷", lambda: fetch_minesweep(code)),
         ("sentiment", "情绪分", lambda: fetch_sentiment(basis_date, data_dir)),
     ]
-    for key, label, fn in jobs:
+    def run(job):
+        key, _, fn = job
         if key in skip:
-            out[key] = _empty("skipped", "本项被跳过")
-            continue
+            return key, _empty("skipped", "本项被跳过")
         if not is_cn and key != "sentiment":
-            out[key] = _empty("skipped", "仅 A 股补全（美股无东财 F10/公告）")
-            continue
+            return key, _empty("skipped", "仅 A 股补全（美股无东财 F10/公告）")
         try:
-            out[key] = fn()
+            return key, fn()
         except Exception as e:                   # noqa: BLE001
-            out[key] = _empty("failed", e)
+            return key, _empty("failed", e)
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        out.update(pool.map(run, jobs))
     out["ok_count"] = sum(1 for k, _, _ in jobs
                           if (out.get(k) or {}).get("status") == "ok")
     return out

@@ -31,7 +31,6 @@ import io
 import json
 import os
 import sys
-import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -1784,10 +1783,7 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
             notes_all.append("回踩15m取数失败：%s" % e)
         if not pullback_bars_15m:
             notes_all.append("回踩15m取数失败或为空：保持 pending_15m，不回退日线收")
-    tmp = os.path.join(tempfile.gettempdir(), "battle_%s.json" % code)
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(market_data, f, ensure_ascii=False, default=str)
-    plan = R.evaluate(code, tmp, pullback_bars_15m=pullback_bars_15m)
+    plan = R.evaluate(code, market_data, pullback_bars_15m=pullback_bars_15m)
     if not plan:
         raise SystemExit("结构判定失败：evaluate 返回空")
     # ★ 判不出买区（wait / 枢轴不足 / ERR）不是崩溃，但必须显式留痕 ——
@@ -1914,8 +1910,10 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
         _dd = sorted(set(list(_dip_buy.GRID_DIPS) + _cd))
     except ImportError:
         _dd = sorted(set([1.0, 1.5, 2.0, 2.5, 3.0] + _cd))
-    dip_bt = dip_backtest_of(bars, dips=_dd, us=is_us)
-    attach_dip_bt(odds, dip_bt, _lc, us=is_us)
+    paused = bool(plan.get("execution_block"))
+    if not paused:
+        dip_bt = dip_backtest_of(bars, dips=_dd, us=is_us)
+        attach_dip_bt(odds, dip_bt, _lc, us=is_us)
     if dip_bt and dip_bt.get("ok"):
         try:
             from gates import dip_buy as _dip_buy
@@ -1936,7 +1934,7 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
                     dip_plan = _dp
         except ImportError:
             pass
-    rec = pick_recommend(odds, z, bars=bars, us=is_us, no_chase=_no_chase,
+    rec = None if paused else pick_recommend(odds, z, bars=bars, us=is_us, no_chase=_no_chase,
                          dip_bt=dip_bt)
     # ★ 深度 review P0 修（2026-11-05）：向上突破跟单档（与向下回踩档并列）。
     # ★ 2026-12-17（老罗拍板）：美股也产出 rec_up —— 旧版 `is_us` 硬关成 None，
@@ -1945,7 +1943,7 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
     # ★ 2026-11-19：A 股引擎判「突破已延伸·不追」时向上档一并关闭 ——
     #   94.86 那种「再涨 3% 追」与「突破段已走完」冲突（正是追高）。美股不走此关：
     #   禁追场景恰恰需要「不回踩」的向上突破路径，与本档语义一致（见函数 docstring）。
-    rec_up = (
+    rec_up = None if paused else (
         _pick_recommend_us_up(odds, z, bars, last_c, t1, atr_v) if is_us else
         (None if _no_chase else _pick_recommend_cn_up(odds, z, bars, last_c, t1, atr_v))
     )
@@ -1958,7 +1956,7 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
             line = (z or {}).get("level")
         if line is not None and line < last_c:
             touch_px = line
-    touch = limit_touch_rate(bars, touch_px)
+    touch = None if paused else limit_touch_rate(bars, touch_px)
     if rec is not None and touch:
         rec["touch_rate"] = touch["pct"]
         rec["touch_px"] = touch["px"]
@@ -2095,15 +2093,6 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
     # 5) 分时
     intra = None
     mint = []
-    if intraday and not is_us:
-        try:
-            # 取 3 个交易日的分钟线（5 分钟粒度 = 144 根），复盘时只取最后一日的段
-            mint = P.kline(sym, min_scale, 144)
-        except Exception as e:
-            notes_all.append("分时取数失败：%s" % e)
-            mint = []
-        if mint:
-            intra = intraday_review(mint, bars, atr_v)
 
     # 6) 同行（并发取日线；非法 A 股代码仍跳过；完成后按 d20 排序，与串行结果一致）
     def _peer_one(pc):
@@ -2176,21 +2165,48 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
             else:
                 notes_all.append("同行对照自动补失败（板块成分取不到），对照表为空")
     peer_rows = []
-    if peer_list:
-        workers = min(PEER_WORKERS, len(peer_list))
-        with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+    if peer_list or not is_us or enrich:
+        # 同行仍参与板块退潮闸。估值和前复权日线不依赖同行结果。
+        def fetch_adjusted():
+            from gates.wyckoff_stage import fetch_bars
+            return fetch_bars(code, n=640)
+
+        def fetch_context():
+            import context_enrich as CE
+            return CE.enrich(code, basis_date=last["d"])
+
+        def fetch_chip():
+            import scr_chip
+            return scr_chip.analyze(code)
+
+        with cf.ThreadPoolExecutor(max_workers=min(len(peer_list), PEER_WORKERS) + 5) as ex:
+            if enrich:
+                context_job = ex.submit(fetch_context)
+            if not is_us:
+                import ash_market
+                valuation_job = ex.submit(FM.fetch_ash_valuation, ash_market.em_secid(code))
+                adjusted_job = ex.submit(fetch_adjusted)
+                if scr:
+                    chip_job = ex.submit(fetch_chip)
+                if intraday:
+                    minute_job = ex.submit(P.kline, sym, min_scale, 144)
             for row in ex.map(_peer_one, peer_list):
                 if row:
                     peer_rows.append(row)
     peer_rows.sort(key=lambda r: -(r.get("d20") or -999))
+    if intraday and not is_us:
+        try:
+            mint = minute_job.result()
+        except Exception as e:
+            notes_all.append("分时取数失败：%s" % e)
+        if mint:
+            intra = intraday_review(mint, bars, atr_v)
 
     valuation = None
     if not is_us:
         # ⚠ 统一走 ash_market（920 北交所 secid 前缀 0；旧口径给 "1." ⇒ 东财返空）
-        import ash_market
-        secid = ash_market.em_secid(code)
         try:
-            valuation = FM.fetch_ash_valuation(secid)
+            valuation = valuation_job.result()
         except Exception as e:
             valuation = {"error": str(e)}
         # 联网估值不可得（报错/空）时，用本地财报快照自算兜底 —— 口径见 valuation_pe.py
@@ -2310,11 +2326,16 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
         # 清掉已写的「仓位口径不一致」提示（已不交易，提示无意义）
         notes_all = [x for x in notes_all if "仓位口径不一致" not in x]
     out["sector_risk"] = _sector
+    from gates.cup_handle import cup_handle
+    out["cup_handle"] = cup_handle(bars[:-1] if _ts_live else bars)
     # 回踩以 Martin Luk 为准：plan_entry 已接管主买点，这里同步审计字段。
     try:
         from gates.pullback_setup import attach_to_analysis as _attach_pb
-        _attach_pb(out, bars, market=("US" if is_us else "CN"),
-                   bars_15m=pullback_bars_15m)
+        if plan.get("pullback_setup") and plan.get("pullback_authority") == "martin_luk":
+            out["pullback_setup"] = plan["pullback_setup"]
+        else:
+            _attach_pb(out, bars, market=("US" if is_us else "CN"),
+                       bars_15m=pullback_bars_15m)
     except Exception as e:                      # noqa: BLE001
         out["pullback_setup"] = {"eligible": False, "error": "%s: %s" % (
             type(e).__name__, e)}
@@ -2365,8 +2386,7 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
     #   ⚠ 失败不得影响主流程（筹码面是增强项，不是闸门）。
     if scr and not is_us:
         try:
-            import scr_chip as _SC
-            out["scr"] = _SC.analyze(code)
+            out["scr"] = chip_job.result()
         except Exception as e:                  # noqa: BLE001
             out["scr"] = {"error": "%s: %s" % (type(e).__name__, e)}
     else:
@@ -2514,8 +2534,7 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
     #   只补事实、不改 recommend/odds/仓位/止损；任一子项失败独立降级；可 --no-enrich 关。
     try:
         if enrich:
-            import context_enrich as CE
-            out["enrich"] = CE.enrich(code, basis_date=out["meta"]["basis_date"])
+            out["enrich"] = context_job.result()
         else:
             out["enrich"] = {"status": "skipped", "reason": "--no-enrich"}
     except Exception as e:                       # noqa: BLE001
@@ -2611,13 +2630,12 @@ def analyze(code, account=None, peers=None, data_file=None, n=330,
     #   失败降级 computable=False，不打断报告（与 ranking_bonus/dual_score 同纪律）。
     _se_bars = bars                            # 分步试仓复用威科夫前复权链（见下方挂载）
     try:
-        from gates.wyckoff_stage import fetch_bars as _wyckoff_fetch
         from gates.wyckoff_stage import stage_of as _wyckoff_stage_of
         if is_us:
             from gates.atr_extension import completed_bars as _wy_completed
             _wy_bars = _wy_completed(bars, market="US")
         else:
-            _wy_bars = _wyckoff_fetch(code, n=640)
+            _wy_bars = adjusted_job.result()
         if not _wy_bars and not is_us:         # A股前复权失败保留原兼容路径
             _wy_bars = bars
             notes_all.append("威科夫阶段：前复权取数失败，回落不复权 bars（均线可能受除权污染）")

@@ -2792,12 +2792,106 @@ def check_html(html):
     return ok, res
 
 
+def render_focus(a, n=None):
+    """复用分析快照，不再请求实时行情。"""
+    from gates.entry_gate import judge
+    from gates.us_wyckoff import from_analysis
+
+    n = n or {}
+    m, p = a["meta"], a.get("plan") or {}
+    sector = _sector_strict(a, n)
+    tv = a.get("top_verdict") or {}
+    life = p.get("ma_lifecycle") or {}
+    gate = judge(a.get("sector_rs"), a.get("wyckoff"), life if life.get("enabled") is not False else None,
+                 rs_hard=False, mode=p.get("mode"))
+    us_gate = from_analysis(a)
+    blocked = (p.get("execution_block") or p.get("top_signal_veto") or p.get("ma_lifecycle_veto")
+               or p.get("market_regime_veto") or sector["risk"] == "avoid" or tv.get("level") == "block"
+               or gate["verdict"] == "deny" or (us_gate and not us_gate["allow_new_long"]))
+    risks = []
+    if sector["risk"] in ("avoid", "watch"):
+        risks.append(("板块禁买" if sector["risk"] == "avoid" else "板块预警") + " · " + esc(sector.get("reason")))
+    if tv.get("level") in ("block", "alert"):
+        risks.append("顶部确认，禁止新开仓" if tv["level"] == "block" else
+                     ("顶部预警" if blocked or p.get("recommend") is False else
+                      "顶部预警 · " + esc(tv.get("advice")).replace("**", "")))
+    if n.get("breakout_hold") or a.get("breakout_hold"):
+        hold = n.get("breakout_hold") or a["breakout_hold"]
+        if not hold.get("error"):
+            risks.append(" · ".join(esc(x) for x in (
+                "突破位 " + num(hold.get("level")), hold.get("verdict"),
+                (hold.get("body_retest") or {}).get("verdict"),
+                (hold.get("vol_vs_body") or {}).get("verdict"),
+                "收盘失效位 " + num(hold["fail_at"]) if hold.get("fail_at") else None
+            ) if x))
+    if m.get("plan_warning"):
+        risks.append(esc(m["plan_warning"]))
+    rec = None if blocked else pick_rec(a)
+    order = ""
+    if rec:
+        action = esc(rec.get("entry_name") or p.get("verdict"))
+        order = "<p>盈亏比 <b>%sR</b></p><table>%s</table>" % (
+            num(rec.get("r1")), build_exec(a, n))
+        risks.extend(n.get("exec_invalid") or [])
+    else:
+        action = "不新开仓"
+        if p.get("execution_block"):
+            action += " · " + esc(p["execution_block"].split("。")[0])
+        elif not blocked:
+            action += " · " + esc(p.get("verdict") or "无可执行档")
+    patterns = []
+    pb = a.get("pullback_setup") or p.get("pullback_setup") or {}
+    levels = pb.get("checks") or {}
+    if levels.get("ema9") is not None:
+        state = ("等15分钟收回后突破" if pb.get("pending_intraday") else
+                 "日线候选" if pb.get("eligible") else "未满足")
+        patterns.append("回踩 · %s　EMA9 <b>%s</b>　EMA21 <b>%s</b>" %
+                        (state, num(levels["ema9"]), num(levels.get("ema21"))))
+    vcp = p.get("vcp_pullback") or {}
+    if vcp.get("hit"):
+        patterns.append("VCP 回踩 · %s　均线带 %s–%s%s" % (
+            esc(vcp.get("pullback_d")), num(vcp.get("buy_zone_lo")), num(vcp.get("buy_zone_hi")),
+            "　RS 未验证" if vcp.get("rs_excess_pct") is None else ""))
+    cup = a.get("cup_handle")
+    if cup:
+        patterns.append("杯柄%s · 杯深 %s%%　柄长 %s 日　上沿 %s　柄底 %s　量比 %s" % (
+            "放量突破" if cup["breakout"] else "候选", num(cup["depth_pct"], 1),
+            cup["handle_days"], num(cup["rim"]), num(cup["handle_low"]), num(cup["rvol"])))
+    mines = n.get("minesweep") or _enrich(a, "minesweep", "minesweep")
+    if mines:
+        risks.extend(mines)
+    elif ((a.get("enrich") or {}).get("minesweep") or {}).get("status") != "ok":
+        risks.append("公告风险未核实")
+    risks.append(n.get("minesweep_note"))
+    risks.extend(x if isinstance(x, str) else esc(x.get("basis")) for x in n.get("caliber_notes") or [])
+    gate_text = build_entry_gate(a, n)
+    if not rec and gate["verdict"] == "pass" and not us_gate:
+        gate_text = "趋势条件通过，仅供观察" + (" · P2 次级档" if gate.get("life_tier") == 2 else "")
+
+    def section(title, items):
+        body = lis([x for x in items if x], empty="")
+        return ("<h2>%s</h2><div class='card'><ul>%s</ul></div>" % (title, body)) if body else ""
+
+    slots = dict(TITLE=esc(m.get("name") or m["code"]) + " · 交易计划",
+                 H1=esc(m.get("name")), CODE_LABEL=esc(m["code"]), ACTION=action,
+                 META_LINE="%s　基准价 %s　%s　%s" % (esc(m["basis_date"]), num(m.get("basis_close")),
+                 "美股 USD" if m.get("market") == "US" else "A股 CNY · T+1", esc(m.get("src"))),
+                 ORDER=order, ENTRY_GATE=gate_text,
+                 PATTERNS=section("形态观察", patterns), RISKS=section("风险与失效条件", risks),
+                 RESEARCH=section("近期催化", n.get("catalysts") or _enrich(a, "catalysts", "catalysts") or []))
+    with open(DEFAULT_TMPL, encoding="utf-8") as f:
+        head = f.read().split("<header>", 1)[0]
+    with open(os.path.join(HERE, "templates", "battle_focus.html"), encoding="utf-8") as f:
+        return SLOT_RE.sub(lambda match: slots[match[1]], head + f.read())
+
+
 def main():
     ap = argparse.ArgumentParser(description="作战计划 HTML 渲染器（模板 + 数据）")
     ap.add_argument("--data", required=True, help="battle_analyze.py 产出的 analysis.json")
     ap.add_argument("--notes", default=None, help="判断/叙述 notes.json")
     ap.add_argument("--out", required=True, help="输出 HTML 路径")
     ap.add_argument("--template", default=DEFAULT_TMPL)
+    ap.add_argument("--full", action="store_true", help="完整报告，含量价复核、全档赔率、财务及评分")
     ap.add_argument("--vp-from", default=None, help="量价结论起始日。不传则用近 20 日")
     ap.add_argument("--vp-to", default=None, help="量价结论结束日。不传则用基准日")
     ap.add_argument("--decision", default=None,
@@ -2816,7 +2910,9 @@ def main():
         with open(a_.notes, encoding="utf-8") as f:
             notes = json.load(f)
 
-    html = render(data, notes, a_.template, vp_from=a_.vp_from, vp_to=a_.vp_to)
+    full = a_.full or a_.template != DEFAULT_TMPL or a_.vp_from or a_.vp_to or a_.decision
+    html = (render(data, notes, a_.template, vp_from=a_.vp_from, vp_to=a_.vp_to)
+            if full else render_focus(data, notes))
     od = os.path.dirname(os.path.abspath(a_.out))
     if od:
         os.makedirs(od, exist_ok=True)
@@ -2824,9 +2920,7 @@ def main():
         f.write(html)
 
     ok, detail = check_html(html)
-    print("渲染完成：%s（%d 字节 / 插槽 %d 个）"
-          % (a_.out, len(html.encode("utf-8")), len(SLOT_RE.findall(open(
-              a_.template, encoding="utf-8").read()))))
+    print("渲染完成：%s（%d 字节）" % (a_.out, len(html.encode("utf-8"))))
     print("标签自检：" + ("通过" if ok else "★ 有异常"))
     print("\n".join(detail))
     return 0 if ok else 1

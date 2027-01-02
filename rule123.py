@@ -832,6 +832,8 @@ def bars_from_us(sym):
 
 def get_bars(sym, data_file=None):
     """→ (bars, spot, meta)。meta 目前只有美股会填（session/as_of/prev_close）。"""
+    if isinstance(data_file, dict):
+        return [dict(b) for b in data_file["bars"]], data_file.get("spot"), None
     if data_file:
         with open(data_file, encoding="utf-8") as f:
             d = json.load(f)
@@ -5200,7 +5202,7 @@ def _plan_entry_core(bars, ev):
     )
     # 旗形只解一次，供「牛旗面线埋伏单」与后续模式块共用（避免在 pack 闭包里重算）。
     _flag_ev = ev.get("bull_flag")
-    if _flag_ev is None:
+    if "bull_flag" not in ev:
         _flag_ev = detect_bull_flag(bars, Hs_all, atr_v)
 
     def pack(mode, priority, setup, verdict, recommend, note, buy_zone=None, path=None):
@@ -5653,9 +5655,7 @@ def _plan_entry_core(bars, ev):
     #   旗面内部**的小结构（旗面 08-19~09-16，19 根），大结构应压小结构。
     #   当日按旧序取了 W底颈线 156.42，而「过牛旗」的真实触发位是旗面线 145.28
     #   —— 低的那个才是牛旗给的位置，也更贴近「不追高」。
-    flag = ev.get("bull_flag")
-    if flag is None:
-        flag = detect_bull_flag(bars, Hs_all, atr_v)
+    flag = _flag_ev
     if flag and last_c is not None:
         f_tl = flag["tl_now"]
         f_days = flag["days_above_tl"]
@@ -5679,7 +5679,7 @@ def _plan_entry_core(bars, ev):
             )
 
     wpat = ev.get("w_bottom")
-    if wpat is None:
+    if "w_bottom" not in ev:
         wpat = detect_w_bottom(bars, Hs_all, Ls_all, atr_v)
     if wpat and last_c is not None:
         neck = wpat["neckline"]
@@ -6744,7 +6744,7 @@ def evaluate(sym, data_file=None, eod=False, *, market_regime_enabled=False, reg
     #   纯透传，不改 mode / recommend 语义（T0 是并行执行方案，先到先做）。
     #   ★ 2026-09-24 追加 `t0_held_for_ride`：line_ride 态下 T0 不接管，若这个
     #     标记被 rebuild 丢掉，报告就看不出「T0 条件成立但不该追」的原因。
-    for _k in ("pullback_setup", "pullback_authority", "pullback_legacy",
+    for _k in ("execution_block", "vcp_pullback", "pullback_setup", "pullback_authority", "pullback_legacy",
                "pullback_legacy_superseded", "pullback_skipped_for_breakout",
                "exit_plan", "near_wall", "near_wall_r", "pullback_target",
                "ma_reclaim", "tier_t0", "t0_held_for_ride", "t0_tail",

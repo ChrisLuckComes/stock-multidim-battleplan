@@ -84,16 +84,24 @@ def detect(bars, idx_bars=None, t=None):
         out["note"] = "样本不足（<90 根）"
         return out
     n = len(bars)
-    t = n - 1 if t is None else int(t)
+    if t is None:
+        # 最迟 t+29 突破、突破后最多 10 根回踩。只保留末日新触发。
+        for i in range(n - 3, max(89, n - 41), -1):
+            if bars[i]["c"] <= bars[i]["o"]:
+                continue
+            if bars[i]["v"] * 5 < PP_VOL_MULT * sum(b["v"] for b in bars[i-5:i]):
+                continue
+            candidate = detect(bars, idx_bars=idx_bars, t=i)
+            if candidate["hit"] and candidate["pullback_i"] == n - 1:
+                candidate["pivot_i"] = i
+                return candidate
+        return out
+    t = int(t)
     if t < 90 or t + 2 >= n:
         out["note"] = "时点越界"
         return out
     cl = [b["c"] for b in bars]
     c = cl[t]
-    atr = R.atr14(bars[:t + 1])
-    if not atr or atr <= 0:
-        out["note"] = "ATR 不可用"
-        return out
 
     # 前置强势：90 根内高点回撤 4~30%
     hh = max(b["h"] for b in bars[t - 90:t - ZONE_N])
@@ -168,6 +176,10 @@ def detect(bars, idx_bars=None, t=None):
         entry = round((m5 + m10) / 2.0, 4)
         # 可执行口径：限价单真触及挂单价才成交（不用 low≤MA10×1.015 的乐观假设）
         if bars[j]["l"] <= entry and bars[j]["c"] >= zone_hi * 0.98:
+            atr = R.atr14(bars[:t + 1])
+            if not atr or atr <= 0:
+                out["note"] = "ATR 不可用"
+                return out
             lo = min(b["l"] for b in bars[max(k, j - 3):j + 1])
             stop = round(lo - 0.5 * atr, 4)
             if entry - stop < MIN_ATR_STOP * atr:
