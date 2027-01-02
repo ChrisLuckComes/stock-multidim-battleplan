@@ -679,6 +679,15 @@ def detect(bars, market="US", bars_15m=None, account=None, risk_pct=None,
             setup=setup, scale=scale, min_shares=1)
     if not out["reasons"] and out["eligible"]:
         out["reasons"].append("pullback_eligible")
+    if signal and target and stop < entry < target:
+        out["next_session_15m"] = {
+            "basis_date": bars[-1].get("d"), "ema9": ema9, "ema21": ema21,
+            "trigger": "above_completed_reclaim_high",
+            "stop": stop, "target": target,
+            "max_price_1_5r": (target + 1.5 * stop) / 2.5,
+            "rr_at_entry": (target - entry) / (entry - stop),
+            "same_day_exit": mkt == "US",
+        }
     return out
 
 

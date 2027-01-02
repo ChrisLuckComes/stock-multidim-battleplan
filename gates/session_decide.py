@@ -902,7 +902,7 @@ def chase_risk(minutes, lookback=20, ratio=6.0, gap_min=1.0, dev_max=6.0):
 
 def decide(day, summary, entry, stop, target, cap=None, account=None,
             risk_scale=1.0, quality=None, cap_tol_pct=None, atr=None,
-            pulse=None, pulse_enabled=True, chase=None, zone_hi=None,
+            pulse=None, pulse_enabled=False, chase=None, zone_hi=None,
             daily_bars=None, atr_extension=None):
     """核心判定。返回结构化结果，供 CLI 与测试用。
 
@@ -913,7 +913,7 @@ def decide(day, summary, entry, stop, target, cap=None, account=None,
     quality: gates.quality_gate.assess() 的返回值，**默认不传（CLI 需显式 --quality）**。
         level=="block" ⇒ 硬否决（仅 --quality-strict 才可能出现）
         level=="warn"  ⇒ risk_scale 乘以质量系数（降权不否决）
-    pulse: 市场脉搏返回值（gates/market_pulse.pulse_for）。默认 None ⇒ 自动取一次。
+    pulse: 市场脉搏返回值（gates/market_pulse.pulse_for）。仅显式启用时使用。
         ⚑ 脉搏**只缩放仓位**，不改 recommend / mode / 买区 / 止损（软约束，铁律①）。
         ⚑ 脉搏缩到 qty 归零时**回退到最小申报单位**（见 _sized_by_pulse），
            避免软约束变成硬否决 → 踏空。
@@ -1582,7 +1582,7 @@ def main(argv=None):
                          "只是便利映射；不改任何买卖判定，与 --risk-scale 同性质。"
                          "完整分档买价/股数见报告「趋势转换分步试仓」卡片。")
     ap.add_argument("--no-pulse", action="store_true",
-                    help="关闭市场脉搏缩仓（默认开：只缩放仓位、不否决开仓）")
+                    help="兼容旧命令，盘中默认不取指数")
     ap.add_argument("--no-lifecycle", action="store_true",
                     help="关闭均线生命周期方向闸（默认开：日线50/150/200+周线10/30/40"
                          "双确认阶段2才放行做多，冲突以新规则为主）")
@@ -1593,6 +1593,9 @@ def main(argv=None):
     ap.add_argument("--quality-strict", action="store_true",
                     help="质量闸严格模式：允许否决（需同时给 --quality；"
                          "默认只提示+降权）")
+    ap.add_argument("--brief", action="store_true", help="只答能否买及当前价格范围")
+    ap.add_argument("--ema", type=int, choices=(9, 21), help="指定回踩均线并启用15分钟确认")
+    ap.add_argument("--pullback15", action="store_true", help="实时追加 EMA9/21 收回后突破确认，可用自动计划")
     args = ap.parse_args(argv)
 
     # 1) 取数（自动计划也需要分钟序列 / 昨收，故先取）
@@ -1618,6 +1621,7 @@ def main(argv=None):
     #   不增加盘中网络请求；延伸闸靠它在无 --plan 路径兜底自算、堵住禁开绕过。
     daily_bars = _cn_daily_bars(args.code)
     atr_v = _cn_atr14(args.code, bars=daily_bars)
+    pb_plan = None
     if args.plan:
         p = plan_from_files(args.plan, args.notes)
         if p.get("blocked") and args.entry is None:
@@ -1630,6 +1634,13 @@ def main(argv=None):
         chase, zone_hi = p.get("chase"), p.get("zone_hi")
         atr_extension = p.get("atr_extension")
         plan_src = "计划文件 %s" % args.plan
+    elif (args.ema or args.pullback15) and (args.entry is None or args.stop is None):
+        from gates.pullback_live import auto_live
+        pb_plan = auto_live(day, daily_bars, "CN", args)
+        if pb_plan is None:
+            return 2
+        entry, stop, target, cap, atr_v = (pb_plan[k] for k in ("entry", "stop", "target", "cap", "atr"))
+        plan_src = "动态EMA%d 回踩突破 %.2f 止损 %.2f 目标 %.2f" % (pb_plan["ema"], entry, stop, target)
     elif args.entry is not None and args.stop is not None:
         entry, stop, target, cap = args.entry, args.stop, args.target, args.cap
         plan_src = "显式参数"
@@ -1643,6 +1654,22 @@ def main(argv=None):
         plan_src = ("自动计划(无--plan)：entry=现价 %.2f，stop=近%d分低点/≥%g×ATR %.2f，"
                     "target=%s %.2f" % (entry, AUTO_LOW_N, T1_MIN_RISK_ATR, stop,
                                         ap_plan.get("target_src") or "日线结构阻力", target))
+
+    if pb_plan is None and (args.pullback15 or args.ema):
+        from gates.pullback_live import live_check
+        if args.asof or getattr(args, "asof_date", None):
+            print("不买" if args.brief else "15m确认仅实时使用")
+            return 3
+        try:
+            confirmation = live_check(day, daily_bars, "CN", entry, stop, target, cap, args.ema)
+            if not args.brief and not args.json:
+                print("15m确认", confirmation)
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+            if args.brief and str(exc).startswith("等突破"):
+                print("不买，" + str(exc))
+            else:
+                print("不买" if args.brief else "不买 · 15m未通过 " + str(exc))
+            return 2
 
     if entry is None or stop is None:
         print("无法解析 entry/stop（计划文件缺字段且未给 --entry/--stop）")
@@ -1689,12 +1716,12 @@ def main(argv=None):
         day, summary, entry, stop, target,
         cap=cap, account=args.account, risk_scale=_eff_risk,
         quality=quality, cap_tol_pct=cap_tol_pct, atr=atr_v,
-        pulse_enabled=not args.no_pulse,
+        pulse_enabled=False,
         chase=chase, zone_hi=zone_hi,       # ★ 全修②
         daily_bars=daily_bars,              # ★ 延伸闸兜底自算数据源（2026-11-11）
         atr_extension=atr_extension,
     )
-    if d.get("handoff"):
+    if d.get("handoff") and not (args.ema or args.pullback15):
         try:
             ch = channels_for_session(args.code, day, account=args.account)
         except Exception as e:
@@ -1712,6 +1739,8 @@ def main(argv=None):
             d = apply_lifecycle_to_session(d, args.code, daily_bars=daily_bars)
         except Exception:
             pass
+    if pb_plan is not None:
+        d["pullback15"] = pb_plan
     d["plan_src"] = plan_src
     if stage_weight is not None:
         d["stage"] = args.stage
@@ -1721,6 +1750,10 @@ def main(argv=None):
     d["elapsed_ms"] = round(fetch_ms + decide_ms, 1)
     d["fetch_ms"] = round(fetch_ms, 1)
     d["decide_ms"] = round(decide_ms, 1)
+    if args.brief and not args.json:
+        from gates.session_brief import brief
+        print(brief(d, "CN", CHASE_DEV_PCT, LIMIT_NEAR))
+        return 0
     if args.json:
         print(json.dumps(d, ensure_ascii=False, default=str))
     else:

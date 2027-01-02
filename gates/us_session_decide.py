@@ -1409,7 +1409,7 @@ def decide_us(day, summary, entry, stop, target, cap=None, atr=None,
               zone_lo=None, zone_hi=None, mode=None, ride_state=None,
               daily_bars=None, channel_expired=False, reaches_deep=None,
               day_low_final=False, structure_plan=None,
-              pulse=None, pulse_enabled=True, chase_auth=None,
+              pulse=None, pulse_enabled=False, chase_auth=None,
               atr_extension=None, quote_fresh=True, quote_note="",
               strong_mode=False):
     """美股核心判定。结构对齐 A股 decide()，去掉涨跌停/主力资金流/整手/昨收+2% 闸。
@@ -1949,7 +1949,7 @@ def main(argv=None):
                     help="关闭均线生命周期方向闸（默认开：日线50/150/200+周线10/30/40"
                          "双确认阶段2才放行做多，冲突以新规则为主）")
     ap.add_argument("--no-pulse", action="store_true",
-                    help="关闭市场脉搏缩仓（默认开：只缩放仓位、不否决开仓）")
+                    help="兼容旧命令，盘中默认不取指数")
     ap.add_argument("--strong", action="store_true",
                     help="强势龙头票三件套（默认关）：①动态止损上移 ②海阔天空免R闸 "
                          "③小仓R门槛1.5→0.8；硬前提=强势结构+硬止损，不满足仍1.5硬闸")
@@ -1964,6 +1964,9 @@ def main(argv=None):
     ap.add_argument("--allow-stale-night-quote", action="store_true",
                     help="夜盘无实时报价时仍按静态收盘价判（默认关闭：fail-closed 不出买单）")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--brief", action="store_true", help="只答能否买及当前价格范围")
+    ap.add_argument("--ema", type=int, choices=(9, 21), help="指定回踩均线并启用15分钟确认")
+    ap.add_argument("--pullback15", action="store_true", help="实时追加 EMA9/21 收回后突破确认，可用自动计划")
     args = ap.parse_args(argv)
 
     symbol = args.symbol.upper()
@@ -2036,12 +2039,20 @@ def main(argv=None):
         return 3
 
     # 3) 解析 entry/stop/target（--plan < --entry/--stop 显式 < 自动计划）
+    pb_plan = None
     if plan:
         entry = args.entry if args.entry is not None else plan["entry"]
         stop = args.stop if args.stop is not None else plan["stop"]
         target = args.target if args.target is not None else plan["target"]
         cap = args.cap if args.cap is not None else plan["cap"]
         plan_src = "计划文件 %s" % args.plan
+    elif (args.ema or args.pullback15) and (args.entry is None or args.stop is None):
+        from gates.pullback_live import auto_live
+        pb_plan = auto_live(day, (stats or {}).get("bars"), "US", args)
+        if pb_plan is None:
+            return 2
+        entry, stop, target, cap, atr = (pb_plan[k] for k in ("entry", "stop", "target", "cap", "atr"))
+        plan_src = "动态EMA%d 回踩突破 %.2f 止损 %.2f 目标 %.2f" % (pb_plan["ema"], entry, stop, target)
     elif args.entry is not None and args.stop is not None:
         entry, stop, target, cap = args.entry, args.stop, args.target, args.cap
         plan_src = "显式参数"
@@ -2052,6 +2063,22 @@ def main(argv=None):
         tgt_txt = "无近高目标" if target is None else "%.2f" % target
         plan_src = ("自动计划(无--plan)：entry=现价 %.2f，stop=近%d分低点 %.2f，"
                     "target=%s" % (entry, AUTO_LOW_N, stop, tgt_txt))
+
+    if pb_plan is None and (args.pullback15 or args.ema):
+        from gates.pullback_live import live_check
+        if args.asof or getattr(args, "asof_date", None):
+            print("不买" if args.brief else "15m确认仅实时使用")
+            return 3
+        try:
+            confirmation = live_check(day, (stats or {}).get("bars"), "US", entry, stop, target, cap, args.ema)
+            if not args.brief and not args.json:
+                print("15m确认", confirmation)
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+            if args.brief and str(exc).startswith("等突破"):
+                print("不买，" + str(exc))
+            else:
+                print("不买" if args.brief else "不买 · 15m未通过 " + str(exc))
+            return 2
 
     if entry is None or stop is None:
         print("无法解析 entry/stop（计划文件缺字段且未给 --entry/--stop）")
@@ -2080,7 +2107,7 @@ def main(argv=None):
                   risk_scale=args.risk_scale,
                   zone_lo=zone_lo, zone_hi=zone_hi, mode=mode,
                   ride_state=ride, structure_plan=structure_plan,
-                  pulse_enabled=not args.no_pulse,
+                  pulse_enabled=False,
                   chase_auth=(plan or {}).get("chase"),  # ★ 全修②
                   atr_extension=(plan or {}).get("atr_extension"),
                   daily_bars=(stats or {}).get("bars"),
@@ -2096,6 +2123,8 @@ def main(argv=None):
                                            daily_bars=(stats or {}).get("bars"))
         except Exception:
             pass
+    if pb_plan is not None:
+        d["pullback15"] = pb_plan
     d["plan_src"] = plan_src
     d["intraday_source"] = args.source
     d["night_quote"] = _nq
@@ -2106,6 +2135,10 @@ def main(argv=None):
     d["elapsed_ms"] = round(fetch_ms + decide_ms, 1)
     d["fetch_ms"] = round(fetch_ms, 1)
     d["decide_ms"] = round(decide_ms, 1)
+    if args.brief and not args.json:
+        from gates.session_brief import brief
+        print(brief(d, "US"))
+        return 0
     if args.json:
         print(json.dumps(d, ensure_ascii=False, default=str))
     else:
